@@ -163,4 +163,90 @@ mod tests {
         );
         assert!(!body.contains("URI=\"key.bin"), "key uri left relative");
     }
+
+    /// 离线回归：广告是 DISCONTINUITY 分隔的短块。过滤只删短块，
+    /// 正文分片、头部 KEY 与 ENDLIST 必须保留；fixture 与实际清单同构。
+    #[test]
+    fn short_discontinuity_blocks_are_dropped_but_content_and_key_are_kept() {
+        let base = "https://cdn.example/vod/abc/abc.m3u8?auth_key=9999999999-0-0-deadbeef";
+        let mut text = String::from(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n",
+        );
+        for i in 0..5 {
+            text.push_str(&format!("#EXTINF:5,\nad-{i}.ts\n"));
+        }
+        text.push_str("#EXT-X-DISCONTINUITY\n#EXT-X-KEY:METHOD=NONE\n");
+        for i in 0..3 {
+            text.push_str(&format!("#EXTINF:100,\nmain-a-{i}.ts\n"));
+        }
+        text.push_str("#EXT-X-DISCONTINUITY\n#EXT-X-KEY:METHOD=NONE\n");
+        for i in 0..5 {
+            text.push_str(&format!("#EXTINF:5,\nad-{i}.ts\n"));
+        }
+        text.push_str("#EXT-X-DISCONTINUITY\n#EXT-X-KEY:METHOD=NONE\n");
+        for i in 0..4 {
+            text.push_str(&format!("#EXTINF:100,\nmain-b-{i}.ts\n"));
+        }
+        text.push_str("#EXT-X-ENDLIST\n");
+
+        let out = rewrite_playlist(base, &text, LOCAL_ORIGIN);
+        assert_eq!(
+            out.matches("#EXTINF:").count(),
+            7,
+            "unexpected segment count: {out}"
+        );
+        assert!(out.contains("#EXT-X-ENDLIST"), "endlist dropped: {out}");
+        assert!(
+            out.contains("#EXT-X-KEY:METHOD=AES-128"),
+            "header key dropped: {out}"
+        );
+        assert!(!out.contains("ad%2D"), "ad segment kept: {out}");
+        assert!(
+            out.contains("main%2Da%2D0%2Ets"),
+            "first content segment dropped: {out}"
+        );
+        assert!(
+            out.contains("main%2Db%2D3%2Ets"),
+            "tail content segment dropped: {out}"
+        );
+    }
+
+    /// 离线回归：短片 VOD 与直播清单不满足过滤条件，必须保持原样。
+    #[test]
+    fn short_vod_and_live_playlists_are_unchanged() {
+        let base = "https://cdn.example/vod/abc/abc.m3u8";
+        let short_vod = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:25,\nshort-a.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:30,\nshort-b.ts\n#EXT-X-ENDLIST\n";
+        let out = rewrite_playlist(base, short_vod, LOCAL_ORIGIN);
+        assert_eq!(
+            out.matches("#EXTINF:").count(),
+            2,
+            "short vod filtered: {out}"
+        );
+
+        let live = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:5,\nlive-a.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:600,\nlive-b.ts\n";
+        let out = rewrite_playlist(base, live, LOCAL_ORIGIN);
+        assert_eq!(
+            out.matches("#EXTINF:").count(),
+            2,
+            "live playlist filtered: {out}"
+        );
+    }
+
+    /// 离线回归：master 清单没有分片，广告过滤不得改变其变体结构。
+    #[test]
+    fn master_playlist_is_unchanged_by_ad_filtering() {
+        let base = "https://cdn.example/vod/abc/master.m3u8";
+        let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nv0.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=1280x720\nv1.m3u8\n";
+        let out = rewrite_playlist(base, text, LOCAL_ORIGIN);
+        assert_eq!(
+            out.matches("#EXT-X-STREAM-INF:").count(),
+            2,
+            "master variants changed: {out}"
+        );
+        assert_eq!(
+            out.matches("/seg?u=").count(),
+            2,
+            "variant urls changed: {out}"
+        );
+    }
 }

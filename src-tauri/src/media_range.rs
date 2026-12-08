@@ -171,6 +171,120 @@ pub(crate) fn hls_attributes(line: &str) -> Option<(&str, Vec<&str>)> {
     Some((tag, attributes))
 }
 
+/// 保守的 HLS 广告块识别阈值。只处理 VOD 清单里由 DISCONTINUITY 分隔的短块，
+/// 不依赖站点域名、广告文案或解密规则；无法满足条件时保持清单原样。
+const AD_BLOCK_MAX_SECS: f64 = 30.0;
+const AD_CONTENT_MIN_SECS: f64 = 120.0;
+const AD_BLOCK_MAX_SHARE: f64 = 0.1;
+const AD_SCAN_MAX_LINES: usize = 20_000;
+
+#[derive(Default)]
+struct HlsBlock {
+    start: usize,
+    seconds: f64,
+    segments: usize,
+}
+
+/// 返回需要跳过的清单行号。只剔除夹在长内容块之间的短块；首块广告连其后的
+/// DISCONTINUITY 一起剔除，尾块广告保留 ENDLIST。
+fn ad_block_drop_lines(text: &str) -> Vec<bool> {
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    if lines.len() > AD_SCAN_MAX_LINES {
+        return vec![false; lines.len()];
+    }
+    let has_endlist = lines.iter().any(|l| l.trim() == "#EXT-X-ENDLIST");
+    let has_master = lines
+        .iter()
+        .any(|l| l.trim_start().starts_with("#EXT-X-STREAM-INF:"));
+    let has_inf = lines.iter().any(|l| l.trim_start().starts_with("#EXTINF:"));
+    if !has_endlist || has_master || !has_inf {
+        return vec![false; lines.len()];
+    }
+
+    // 保留清单头（含 KEY/MAP/DATERANGE），块 0 从首个分片开始；
+    // 出现在 DISCONTINUITY 之后的 KEY/MAP 仍属于对应块，随块一起过滤。
+    let mut header_end = lines.len();
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if line.starts_with("#EXTINF:") || (!line.is_empty() && !line.starts_with('#')) {
+            header_end = idx;
+            break;
+        }
+    }
+
+    let mut blocks: Vec<HlsBlock> = Vec::new();
+    let mut current = HlsBlock {
+        start: header_end,
+        ..Default::default()
+    };
+    let mut pending_secs = 0.0f64;
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if line == "#EXT-X-DISCONTINUITY" {
+            if current.segments > 0 {
+                blocks.push(std::mem::take(&mut current));
+            }
+            current.start = idx;
+            continue;
+        }
+        if line.starts_with("#EXTINF:") {
+            pending_secs = line[8..]
+                .split(',')
+                .next()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0);
+            continue;
+        }
+        if !line.is_empty() && !line.starts_with('#') && pending_secs > 0.0 {
+            current.seconds += pending_secs;
+            current.segments += 1;
+            pending_secs = 0.0;
+        }
+    }
+    if current.segments > 0 {
+        blocks.push(current);
+    }
+    if blocks.len() < 2 {
+        return vec![false; lines.len()];
+    }
+
+    let longest = blocks.iter().map(|b| b.seconds).fold(0.0f64, f64::max);
+    if longest < AD_CONTENT_MIN_SECS {
+        return vec![false; lines.len()];
+    }
+    let ad: Vec<bool> = blocks
+        .iter()
+        .map(|b| {
+            b.segments > 0
+                && b.seconds <= AD_BLOCK_MAX_SECS
+                && b.seconds <= longest * AD_BLOCK_MAX_SHARE
+        })
+        .collect();
+    if !ad.iter().any(|&x| x) || ad.iter().all(|&x| x) {
+        return vec![false; lines.len()];
+    }
+
+    let content_end = lines
+        .iter()
+        .position(|l| l.trim() == "#EXT-X-ENDLIST")
+        .unwrap_or(lines.len());
+    let mut drop = vec![false; lines.len()];
+    for (i, &is_ad) in ad.iter().enumerate() {
+        if !is_ad {
+            continue;
+        }
+        let end = if i + 1 < blocks.len() {
+            blocks[i + 1].start
+        } else {
+            content_end
+        };
+        for idx in blocks[i].start..end {
+            drop[idx] = true;
+        }
+    }
+    drop
+}
+
 /// Rewrite an HLS playlist to local `/seg?u=` URLs in a single pass; when
 /// `index_prefetch` is true, simultaneously propagates stream headers and
 /// indexes prefetch/byterange metadata without re-scanning or re-parsing URLs.
@@ -232,6 +346,7 @@ fn rewrite_playlist_core_inner(
     let mut got_map = false;
     let mut next_is_byterange = false;
     let trimmed_text = text.trim_start_matches('\u{feff}');
+    let ad_drop = ad_block_drop_lines(trimmed_text);
     let has_any_key_tag = scoped_key.is_some()
         && trimmed_text
             .lines()
@@ -239,7 +354,10 @@ fn rewrite_playlist_core_inner(
     let mut injected_key = false;
 
     let mut out = String::with_capacity(text.len().saturating_mul(3).max(512));
-    for raw in trimmed_text.lines() {
+    for (line_idx, raw) in trimmed_text.lines().enumerate() {
+        if ad_drop.get(line_idx).copied().unwrap_or(false) {
+            continue;
+        }
         let line = raw.trim_end();
         if line.is_empty() {
             out.push('\n');

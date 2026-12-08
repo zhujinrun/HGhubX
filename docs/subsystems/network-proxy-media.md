@@ -45,7 +45,7 @@
   `resolve_target()`、`redirect_target()`。
 - 媒体入口与整形：[`src-tauri/src/media/mod.rs`](../../src-tauri/src/media/mod.rs) 的
   `LOCAL_ORIGIN`、`handle()`、`handle_body()`、`clear_caches()`；
-  [`hls.rs`](../../src-tauri/src/media/hls.rs) 的 `load_playlist()`、`rewrite_playlist()`（共享委托 `media_range.rs` 的统一 `PL_CACHE` 与单遍改写）；
+  [`hls.rs`](../../src-tauri/src/media/hls.rs) 的 `load_playlist()`、`rewrite_playlist()`（共享委托 `media_range.rs` 的统一 `PL_CACHE` 与单遍改写）；VOD 清单里由 `#EXT-X-DISCONTINUITY` 分隔、时长 ≤ 30 秒且不超过最长内容块 10% 的短块在改写时剔除，用于过滤前贴/中插广告；不依赖站点域名、广告文案或解密规则，条件不满足时保持清单原样；
   [`image.rs`](../../src-tauri/src/media/image.rs) 的 `load_image()`（`IMG_FETCH_SEM` 限制 6 路并发上游拉取/解密，`<= 64 KiB` 加密封面就地同步解密）；
   [`segment.rs`](../../src-tauri/src/media/segment.rs) 的 `load_segment()`、`load_segment_raw()`、`is_cached_segment()`（走 `LruCache::contains()` 零克隆存在性检查）；
   [`src-tauri/src/media_unwrap.rs`](../../src-tauri/src/media_unwrap.rs) 的 `unwrap_png_chunk()`、`decode_playlist_response()`、`decode_segment_response()`、`decode_image_response()`、`image_kind()`、`should_bypass_range()`、`looks_like_wrapped_mime()`、`looks_like_wrapped_prefix()`、`sniff_unwrapped_mime()`、`playlist_error()`、`segment_unwrap_error()`；
