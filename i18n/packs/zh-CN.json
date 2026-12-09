@@ -1595,6 +1595,8 @@
     "settings.failedToSaveSecuritySettingPrevious": "安全设置保存失败，已保持原模式",
     "settings.favoritesWatchHistoryItems": "{0} 部收藏 · {1} 条观看记录",
     "settings.filterByGroup": "按分组筛选",
+    "settings.filterHlsAds": "过滤 HLS 插播广告",
+    "settings.filterHlsAdsDesc": "移除 VOD 播放列表中短小的插播广告片段；默认关闭，部分源生效",
     "settings.group": "分组",
     "settings.group.about": "更新与关于",
     "settings.group.content": "内容偏好",

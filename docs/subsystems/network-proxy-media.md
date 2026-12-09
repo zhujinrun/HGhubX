@@ -45,7 +45,7 @@
   `resolve_target()`、`redirect_target()`。
 - 媒体入口与整形：[`src-tauri/src/media/mod.rs`](../../src-tauri/src/media/mod.rs) 的
   `LOCAL_ORIGIN`、`handle()`、`handle_body()`、`clear_caches()`；
-  [`hls.rs`](../../src-tauri/src/media/hls.rs) 的 `load_playlist()`、`rewrite_playlist()`（共享委托 `media_range.rs` 的统一 `PL_CACHE` 与单遍改写）；VOD 清单里由 `#EXT-X-DISCONTINUITY` 分隔、时长 ≤ 30 秒且不超过最长内容块 10% 的短块在改写时剔除，用于过滤前贴/中插广告；不依赖站点域名、广告文案或解密规则，条件不满足时保持清单原样；
+  [`hls.rs`](../../src-tauri/src/media/hls.rs) 的 `load_playlist()`、`rewrite_playlist()`（共享委托 `media_range.rs` 的统一 `PL_CACHE` 与单遍改写）；VOD 广告短块过滤由 `hls_ad_filter` 设置驱动、**默认关闭**，由 `api::platform::hls_ad_filter_set` 同步媒体层状态并递增 `PL_CACHE` 代次使切换前缓存失效；开启后仅对含 `ENDLIST` 的非 master VOD 清单剔除由 `#EXT-X-DISCONTINUITY` 分隔、时长 ≤ 30 秒且不超过最长内容块 10% 的短块，不依赖站点域名或广告文案；保留块存在 RFC 8216 §5.2 隐式 IV 的 AES-128 分片时保守放弃过滤，避免删片后序号前移破坏解密；被删块承载且正文继承的 `KEY`/`MAP` 行保持原样走改写与预取；条件不满足时清单原样返回；
   [`image.rs`](../../src-tauri/src/media/image.rs) 的 `load_image()`（`IMG_FETCH_SEM` 限制 6 路并发上游拉取/解密，`<= 64 KiB` 加密封面就地同步解密）；
   [`segment.rs`](../../src-tauri/src/media/segment.rs) 的 `load_segment()`、`load_segment_raw()`、`is_cached_segment()`（走 `LruCache::contains()` 零克隆存在性检查）；
   [`src-tauri/src/media_unwrap.rs`](../../src-tauri/src/media_unwrap.rs) 的 `unwrap_png_chunk()`、`decode_playlist_response()`、`decode_segment_response()`、`decode_image_response()`、`image_kind()`、`should_bypass_range()`、`looks_like_wrapped_mime()`、`looks_like_wrapped_prefix()`、`sniff_unwrapped_mime()`、`playlist_error()`、`segment_unwrap_error()`；

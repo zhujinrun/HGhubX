@@ -169,6 +169,8 @@ type Persist = GuestData & {
   skipIntroSecs: number;
   /** Seconds before episode end to auto-advance to next episode (0 = off, max 600). */
   skipOutroSecs: number;
+  /** Filter short ad blocks inserted into VOD HLS playlists (off by default). */
+  hlsAdFilter: boolean;
   /** Mobile long-press left-half slow motion (0.5x); default false = whole-screen fast hold. */
   holdSlowEnabled: boolean;
   /** Mobile Feed controls hidden from the on-screen chrome (`settings` is always visible). */
@@ -183,7 +185,7 @@ const DEFAULTS: Persist = {
   muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, preferHevc: true,
   balanceVolume: false, fsIdleSecs: 3, startupTab: "home", ambientGlow: false, enhanceMode: "off", enhanceStrength: "standard",
   idleControlsTransparency: 60,
-  skipIntroSecs: 0, skipOutroSecs: 0, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false,
+  skipIntroSecs: 0, skipOutroSecs: 0, hlsAdFilter: false, holdSlowEnabled: false, hiddenPlaybackButtons: [], oledGuard: false,
 };
 
 function clampSkipSecs(raw: unknown): number {
@@ -302,6 +304,7 @@ function loadPersistWithMeta(): LoadedPersist {
     const enhanceStrength = normalizeEnhanceStrength(p.enhanceStrength) ?? "standard";
     const skipIntroSecs = clampSkipSecs(p.skipIntroSecs);
     const skipOutroSecs = clampSkipSecs(p.skipOutroSecs);
+    const hlsAdFilter = p.hlsAdFilter === true;
     const holdSlowEnabled = p.holdSlowEnabled === true;
     const hiddenPlaybackButtons = normalizeHiddenPlaybackButtons(p.hiddenPlaybackButtons);
     const oledGuard = p.oledGuard === true;
@@ -333,6 +336,7 @@ function loadPersistWithMeta(): LoadedPersist {
       enhanceStrength,
       skipIntroSecs,
       skipOutroSecs,
+      hlsAdFilter,
       holdSlowEnabled,
       hiddenPlaybackButtons,
       oledGuard,
@@ -465,6 +469,7 @@ type Store = {
   enhanceStrength: EnhanceStrength; setEnhanceStrength: (strength: EnhanceStrength) => void;
   skipIntroSecs: number; setSkipIntroSecs: (secs: number) => void;
   skipOutroSecs: number; setSkipOutroSecs: (secs: number) => void;
+  hlsAdFilter: boolean; setHlsAdFilter: (on: boolean) => void;
   holdSlowEnabled: boolean; setHoldSlowEnabled: (on: boolean) => void;
   hiddenPlaybackButtons: PlaybackButton[]; setHiddenPlaybackButtons: (buttons: PlaybackButton[]) => void;
   oledGuard: boolean; setOledGuard: (on: boolean) => void;
@@ -599,6 +604,7 @@ export type PreferencesState = Pick<
   | "enhanceStrength" | "setEnhanceStrength"
   | "skipIntroSecs" | "setSkipIntroSecs"
   | "skipOutroSecs" | "setSkipOutroSecs"
+  | "hlsAdFilter" | "setHlsAdFilter"
   | "holdSlowEnabled" | "setHoldSlowEnabled"
   | "hiddenPlaybackButtons" | "setHiddenPlaybackButtons"
   | "oledGuard" | "setOledGuard"
@@ -1190,6 +1196,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  // Rust 侧广告过滤默认关闭且不持久化：仅挂载时把本端已保存偏好同步一次。
+  // 后续变更由 setHlsAdFilter 直接同步；不放入 readBoot，避免切线时写回旧值。
+  useEffect(() => {
+    void api.hlsAdFilterSet(p.hlsAdFilter).catch(() => { /* 浏览器预览无宿主时忽略 */ });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const setStrictSecurity = useCallback(async (on: boolean) => {
     if (!strictSecurityReady) throw new Error(tr("shared.securitySettingNotReadyYetPlease"));
     setSecurityPending(true);
@@ -1384,6 +1397,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setSkipOutroSecs = useCallback((secs: number) => {
     setP((s) => ({ ...s, skipOutroSecs: clampSkipSecs(secs) }));
   }, []);
+  const setHlsAdFilter = useCallback((on: boolean) => {
+    setP((s) => ({ ...s, hlsAdFilter: on }));
+    // Rust 侧不持久化该开关，默认关闭；把手势之外的每次变更都同步到媒体层。
+    void api.hlsAdFilterSet(on).catch(() => { /* 浏览器预览无宿主时忽略 */ });
+  }, []);
   const setHoldSlowEnabled = useCallback((on: boolean) => {
     setP((s) => ({ ...s, holdSlowEnabled: on }));
   }, []);
@@ -1479,6 +1497,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     enhanceStrength: p.enhanceStrength, setEnhanceStrength,
     skipIntroSecs: p.skipIntroSecs, setSkipIntroSecs,
     skipOutroSecs: p.skipOutroSecs, setSkipOutroSecs,
+    hlsAdFilter: p.hlsAdFilter, setHlsAdFilter,
     holdSlowEnabled: p.holdSlowEnabled, setHoldSlowEnabled,
     hiddenPlaybackButtons: p.hiddenPlaybackButtons, setHiddenPlaybackButtons,
     oledGuard: p.oledGuard, setOledGuard,
@@ -1510,6 +1529,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     p.enhanceStrength, setEnhanceStrength,
     p.skipIntroSecs, setSkipIntroSecs,
     p.skipOutroSecs, setSkipOutroSecs,
+    p.hlsAdFilter, setHlsAdFilter,
     p.holdSlowEnabled, setHoldSlowEnabled,
     p.hiddenPlaybackButtons, setHiddenPlaybackButtons,
     p.oledGuard, setOledGuard,

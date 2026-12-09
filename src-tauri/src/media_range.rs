@@ -178,19 +178,96 @@ const AD_CONTENT_MIN_SECS: f64 = 120.0;
 const AD_BLOCK_MAX_SHARE: f64 = 0.1;
 const AD_SCAN_MAX_LINES: usize = 20_000;
 
+/// 由前端设置驱动，默认关闭。切换时同步递增 `PL_CACHE` 代次。
+static HLS_AD_FILTER_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn hls_ad_filter_enabled() -> bool {
+    HLS_AD_FILTER_ENABLED.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_hls_ad_filter_enabled(enabled: bool) {
+    HLS_AD_FILTER_ENABLED.store(enabled, Ordering::Release);
+    clear_playlist_cache();
+}
+
 #[derive(Default)]
 struct HlsBlock {
     start: usize,
     seconds: f64,
     segments: usize,
+    key_lines: Vec<(usize, String)>,
+    map_lines: Vec<(usize, String)>,
+    /// 该块的分片在 RFC 8216 §5.2 隐式 IV 的 AES-128 下解密。
+    implicit_aes: bool,
 }
 
-/// 返回需要跳过的清单行号。只剔除夹在长内容块之间的短块；首块广告连其后的
-/// DISCONTINUITY 一起剔除，尾块广告保留 ENDLIST。
-fn ad_block_drop_lines(text: &str) -> Vec<bool> {
+/// 清单改写计划：`drop` 标记被剔除的行。被删广告块承载但正文仍继承的
+/// KEY/MAP 行不置 drop，继续走原有 URI 改写与预取链路。
+#[derive(Default)]
+struct AdFilterPlan {
+    drop: Vec<bool>,
+}
+
+impl AdFilterPlan {
+    fn unchanged(line_count: usize) -> Self {
+        Self {
+            drop: vec![false; line_count],
+        }
+    }
+}
+
+enum KeyMode {
+    None,
+    ImplicitAes,
+    Other,
+}
+
+fn key_mode(line: &str) -> KeyMode {
+    let Some((tag, attributes)) = hls_attributes(line) else {
+        return KeyMode::Other;
+    };
+    if tag != "#EXT-X-KEY" {
+        return KeyMode::Other;
+    }
+    let mut method_none = false;
+    let mut aes = false;
+    let mut has_iv = false;
+    for attribute in attributes {
+        if let Some((key, value)) = attribute.split_once('=') {
+            match key.trim().to_ascii_uppercase().as_str() {
+                "METHOD" => {
+                    method_none = value.trim().eq_ignore_ascii_case("NONE");
+                    aes = value.trim().eq_ignore_ascii_case("AES-128");
+                }
+                "IV" => has_iv = true,
+                _ => {}
+            }
+        }
+    }
+    if method_none {
+        KeyMode::None
+    } else if aes && !has_iv {
+        KeyMode::ImplicitAes
+    } else {
+        KeyMode::Other
+    }
+}
+
+fn is_key_or_map_line(line: &str) -> bool {
+    line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-MAP:")
+}
+
+/// 计算广告短块过滤计划。默认关闭；命中隐式 IV AES-128 正文时保守放弃过滤，
+/// 避免删除分片后序号前移破坏解密（RFC 8216 §5.2）。
+fn ad_filter_plan(text: &str) -> AdFilterPlan {
     let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
-    if lines.len() > AD_SCAN_MAX_LINES {
-        return vec![false; lines.len()];
+    let mut plan = AdFilterPlan::unchanged(lines.len());
+    if !hls_ad_filter_enabled() || lines.len() > AD_SCAN_MAX_LINES {
+        return plan;
+    }
+    // 绝大多数正常清单没有不连续块，直接早退，不分配额外结构。
+    if !lines.iter().any(|l| l.trim() == "#EXT-X-DISCONTINUITY") {
+        return plan;
     }
     let has_endlist = lines.iter().any(|l| l.trim() == "#EXT-X-ENDLIST");
     let has_master = lines
@@ -198,11 +275,11 @@ fn ad_block_drop_lines(text: &str) -> Vec<bool> {
         .any(|l| l.trim_start().starts_with("#EXT-X-STREAM-INF:"));
     let has_inf = lines.iter().any(|l| l.trim_start().starts_with("#EXTINF:"));
     if !has_endlist || has_master || !has_inf {
-        return vec![false; lines.len()];
+        return plan;
     }
 
-    // 保留清单头（含 KEY/MAP/DATERANGE），块 0 从首个分片开始；
-    // 出现在 DISCONTINUITY 之后的 KEY/MAP 仍属于对应块，随块一起过滤。
+    // 清单头在首个 EXTINF 之前：BYTERANGE / PROGRAM-DATE-TIME / KEY / MAP 等
+    // 分片前置标签都留在头部，不会被误挂到后续分片或计入首块。
     let mut header_end = lines.len();
     for (idx, raw) in lines.iter().enumerate() {
         let line = raw.trim();
@@ -212,6 +289,10 @@ fn ad_block_drop_lines(text: &str) -> Vec<bool> {
         }
     }
 
+    let mut effective_implicit_aes = lines[..header_end.min(lines.len())]
+        .iter()
+        .filter(|raw| raw.trim().starts_with("#EXT-X-KEY:"))
+        .any(|raw| matches!(key_mode(raw.trim()), KeyMode::ImplicitAes));
     let mut blocks: Vec<HlsBlock> = Vec::new();
     let mut current = HlsBlock {
         start: header_end,
@@ -227,6 +308,12 @@ fn ad_block_drop_lines(text: &str) -> Vec<bool> {
             current.start = idx;
             continue;
         }
+        if line.starts_with("#EXT-X-KEY:") {
+            current.key_lines.push((idx, line.to_string()));
+            effective_implicit_aes = matches!(key_mode(line), KeyMode::ImplicitAes);
+        } else if line.starts_with("#EXT-X-MAP:") {
+            current.map_lines.push((idx, line.to_string()));
+        }
         if line.starts_with("#EXTINF:") {
             pending_secs = line[8..]
                 .split(',')
@@ -238,6 +325,7 @@ fn ad_block_drop_lines(text: &str) -> Vec<bool> {
         if !line.is_empty() && !line.starts_with('#') && pending_secs > 0.0 {
             current.seconds += pending_secs;
             current.segments += 1;
+            current.implicit_aes |= effective_implicit_aes;
             pending_secs = 0.0;
         }
     }
@@ -245,12 +333,12 @@ fn ad_block_drop_lines(text: &str) -> Vec<bool> {
         blocks.push(current);
     }
     if blocks.len() < 2 {
-        return vec![false; lines.len()];
+        return plan;
     }
 
     let longest = blocks.iter().map(|b| b.seconds).fold(0.0f64, f64::max);
     if longest < AD_CONTENT_MIN_SECS {
-        return vec![false; lines.len()];
+        return plan;
     }
     let ad: Vec<bool> = blocks
         .iter()
@@ -261,28 +349,76 @@ fn ad_block_drop_lines(text: &str) -> Vec<bool> {
         })
         .collect();
     if !ad.iter().any(|&x| x) || ad.iter().all(|&x| x) {
-        return vec![false; lines.len()];
+        return plan;
+    }
+    // 保留块若存在隐式 IV 的 AES-128 分片，删片会让后续序号前移而破坏解密。
+    // 此时放弃本次过滤，绝不冒险改写加密流。
+    if blocks
+        .iter()
+        .zip(ad.iter())
+        .any(|(block, &is_ad)| !is_ad && block.implicit_aes)
+    {
+        return plan;
+    }
+
+    // 被删块的 KEY/MAP 若被下一个保留块继承，必须留下原行走 URI 改写与预取链路。
+    let mut inherited: Vec<bool> = vec![false; lines.len()];
+    for (i, &is_ad) in ad.iter().enumerate() {
+        if !is_ad {
+            continue;
+        }
+        let Some(next_kept) = (i + 1..blocks.len()).find(|&j| !ad[j]) else {
+            continue;
+        };
+        let kept = &blocks[next_kept];
+        if kept.key_lines.is_empty() {
+            if let Some((idx, _)) = blocks[i].key_lines.last() {
+                inherited[*idx] = true;
+            }
+        }
+        if kept.map_lines.is_empty() {
+            if let Some((idx, _)) = blocks[i].map_lines.last() {
+                inherited[*idx] = true;
+            }
+        }
     }
 
     let content_end = lines
         .iter()
         .position(|l| l.trim() == "#EXT-X-ENDLIST")
         .unwrap_or(lines.len());
-    let mut drop = vec![false; lines.len()];
     for (i, &is_ad) in ad.iter().enumerate() {
         if !is_ad {
             continue;
         }
         let end = if i + 1 < blocks.len() {
-            blocks[i + 1].start
+            // 首块广告连其后的 DISCONTINUITY 一起剔除；中间块保留与后一块的分隔符。
+            blocks[i + 1].start + usize::from(i == 0)
         } else {
             content_end
         };
-        for idx in blocks[i].start..end {
-            drop[idx] = true;
+        for idx in blocks[i].start..end.min(lines.len()) {
+            if !inherited[idx] {
+                plan.drop[idx] = true;
+            }
         }
     }
-    drop
+
+    // 首块广告专属 KEY/MAP 若写在清单头，正文又自带 KEY/MAP，则头部密钥已失效：
+    // 保留它会让预取抢先命中死密钥，阻断真正的内容密钥预取。
+    if ad.first() == Some(&true) {
+        if let Some(first_kept) = ad.iter().position(|&x| !x) {
+            let kept = &blocks[first_kept];
+            if !kept.key_lines.is_empty() || !kept.map_lines.is_empty() {
+                for idx in 0..header_end.min(lines.len()) {
+                    if is_key_or_map_line(lines[idx].trim()) && !inherited[idx] {
+                        plan.drop[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    plan
 }
 
 /// Rewrite an HLS playlist to local `/seg?u=` URLs in a single pass; when
@@ -346,16 +482,18 @@ fn rewrite_playlist_core_inner(
     let mut got_map = false;
     let mut next_is_byterange = false;
     let trimmed_text = text.trim_start_matches('\u{feff}');
-    let ad_drop = ad_block_drop_lines(trimmed_text);
+    let ad_plan = ad_filter_plan(trimmed_text);
+    // scoped_key 注入判定只看过滤后保留的行，避免被删广告块的 KEY 误拦注入。
     let has_any_key_tag = scoped_key.is_some()
-        && trimmed_text
-            .lines()
-            .any(|l| l.trim_start().starts_with("#EXT-X-KEY:"));
+        && trimmed_text.lines().enumerate().any(|(idx, line)| {
+            !ad_plan.drop.get(idx).copied().unwrap_or(false)
+                && line.trim_start().starts_with("#EXT-X-KEY:")
+        });
     let mut injected_key = false;
 
     let mut out = String::with_capacity(text.len().saturating_mul(3).max(512));
     for (line_idx, raw) in trimmed_text.lines().enumerate() {
-        if ad_drop.get(line_idx).copied().unwrap_or(false) {
+        if ad_plan.drop.get(line_idx).copied().unwrap_or(false) {
             continue;
         }
         let line = raw.trim_end();

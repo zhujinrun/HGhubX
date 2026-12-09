@@ -190,8 +190,11 @@
   必须清空。没有这个边界，首页会同时为多张卡片恢复清单。
 - hls.js 配置禁用 interstitials/content steering，`preferManagedMediaSource:false`；
   iOS 关闭 worker。媒体层还会移除 playlist 中可派生请求的 URI 字段。
-- 媒体层改写 `/hls` 清单时按 `#EXT-X-DISCONTINUITY` 结构剔除短广告块，播放器收到的
-  VOD 时间线不含这些块；该过滤只用通用结构阈值，不识别站点或广告文案。
+- 「设置 → 播放 → 过滤 HLS 插播广告」默认关闭，前端（标准版与 TV 版）持久化偏好，
+  切换时经 `hls_ad_filter_set` 同步媒体层并使 `PL_CACHE` 失效。开启后媒体层改写 `/hls`
+  清单时按 `#EXT-X-DISCONTINUITY` 结构剔除短广告块，播放器收到的 VOD 时间线不含这些块；
+  该过滤只用通用结构阈值，不识别站点或广告文案；保留块使用隐式 IV 的 AES-128 时放弃过滤，
+  避免删片破坏解密。
 - iOS AVFoundation 不能读 `hg://`，所以只通过 `ios_media_http` 的临时 loopback
   capability 提供 `/hls` 与 `/seg`；不支持 `/img`，也不把该端口暴露成通用代理。
 - Linux WebKitGTK 没有 MediaSource 时由 GStreamer 播 HLS；`linux_http` 绑定失败时
