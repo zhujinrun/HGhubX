@@ -1201,10 +1201,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Rust 侧广告过滤默认关闭且不持久化：仅挂载时把本端已保存偏好同步一次。
-  // 后续变更由 setHlsAdFilter 直接同步；不放入 readBoot，避免切线时写回旧值。
+  // Rust 侧广告过滤默认关闭且不持久化：仅当本端已保存开启时在挂载时同步一次，
+  // 默认关闭时零启动 IPC；后续变更由 setHlsAdFilter 直接同步。
   useEffect(() => {
-    void api.hlsAdFilterSet(p.hlsAdFilter).catch(() => { /* 浏览器预览无宿主时忽略 */ });
+    if (p.hlsAdFilter) {
+      void api.hlsAdFilterSet(true).catch(() => { /* 浏览器预览无宿主时忽略 */ });
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

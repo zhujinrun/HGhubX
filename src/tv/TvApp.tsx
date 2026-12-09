@@ -181,10 +181,12 @@ export default function TvApp(){
   }),[activeSource]);
   const defaultTab=enabledNav[0]?.id??"library";
   const prevSourceId=useRef<string|null>(null);
-  // TV 版广告过滤偏好存于本端，Rust 默认关闭：启动时同步一次。
+  // TV 版广告过滤偏好存于本端，Rust 默认关闭：仅已开启时启动同步一次，默认关闭零启动 IPC。
   useEffect(()=>{
-    void api.hlsAdFilterSet(playback.hlsAdFilter).catch(()=>{ /* 浏览器预览无宿主时忽略 */ });
-  // 只在启动时同步；后续变更由设置页 handle 同步。
+    if(playback.hlsAdFilter){
+      void api.hlsAdFilterSet(true).catch(()=>{ /* 浏览器预览无宿主时忽略 */ });
+    }
+  // 只在启动且已开启时同步；后续变更由设置页 handle 同步。
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[]);
   useEffect(()=>{
