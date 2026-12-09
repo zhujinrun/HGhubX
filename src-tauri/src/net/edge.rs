@@ -37,16 +37,15 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, String>>,
 {
-    with_retry_for_host(retry, "", f).await
+    with_retry_for_host(if retry { 3 } else { 1 }, "", f).await
 }
 
-async fn with_retry_for_host<F, Fut, T>(retry: bool, host: &str, mut f: F) -> Result<T, String>
+async fn with_retry_for_host<F, Fut, T>(attempts: usize, host: &str, mut f: F) -> Result<T, String>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, String>>,
 {
     let mut last = String::from("network error");
-    let attempts = if retry { 3 } else { 1 };
     for attempt in 0..attempts {
         match f().await {
             Ok(v) => return Ok(v),
@@ -82,21 +81,21 @@ pub(crate) fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
-/// 拉原始字节（m3u8 / 分片），保留重定向后的最终 URL。
+/// 拉原始字节（分片 / 嵌套子清单），非清单二进制分片请求 `Accept-Encoding: identity`。
 pub async fn fetch_bytes(url: &str) -> Result<(Option<String>, Vec<u8>), String> {
-    fetch_bytes_inner(url, false).await.map(|(_, ctype, bytes)| (ctype, bytes))
+    fetch_bytes_inner(url, false, !crate::media_range::looks_like_playlist_url(url)).await.map(|(_, ctype, bytes)| (ctype, bytes))
 }
 
-/// 拉封面图片字节（按激活源声明的受限 `media.imageHeaders` 附加防盗链头）。
+/// 拉封面图片字节（按激活源声明的受限 `media.imageHeaders` 附加防盗链头，请求 `identity` 避免无效解压）。
 pub async fn fetch_image_bytes(url: &str) -> Result<(Option<String>, Vec<u8>), String> {
-    fetch_bytes_inner(url, true).await.map(|(_, ctype, bytes)| (ctype, bytes))
+    fetch_bytes_inner(url, true, true).await.map(|(_, ctype, bytes)| (ctype, bytes))
 }
 
 pub async fn fetch_bytes_with_url(url: &str) -> Result<(String, Option<String>, Vec<u8>), String> {
-    fetch_bytes_inner(url, false).await
+    fetch_bytes_inner(url, false, false).await
 }
 
-async fn fetch_bytes_inner(url: &str, is_image: bool) -> Result<(String, Option<String>, Vec<u8>), String> {
+async fn fetch_bytes_inner(url: &str, is_image: bool, identity_encoding: bool) -> Result<(String, Option<String>, Vec<u8>), String> {
     let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
     let resource = if crate::playback_log::enabled() { crate::playback_log::resource_id(url) } else { String::new() };
     let mut attempt = 0;
@@ -113,9 +112,10 @@ async fn fetch_bytes_inner(url: &str, is_image: bool) -> Result<(String, Option<
             .ok()
             .is_some_and(|routes| routes.prefers_public(&host, Instant::now())),
     );
+    let (max_attempts, wall_secs, attempt_secs) = if is_image { (2, 10, 6) } else { (3, 22, 11) };
     // Keep total fetch+retry wall-clock strictly below Android wry's 30s custom-protocol channel timeout.
-    let deadline = Instant::now() + Duration::from_secs(22);
-    with_retry_for_host(true, &host, || {
+    let deadline = Instant::now() + Duration::from_secs(wall_secs);
+    with_retry_for_host(max_attempts, &host, || {
         attempt += 1;
         let attempt = attempt;
         let resource = resource.clone();
@@ -128,7 +128,7 @@ async fn fetch_bytes_inner(url: &str, is_image: bool) -> Result<(String, Option<
             if remaining < Duration::from_secs(2) {
                 return Err("NET_TIMEOUT".to_string());
             }
-            let attempt_timeout = remaining.min(Duration::from_secs(11));
+            let attempt_timeout = remaining.min(Duration::from_secs(attempt_secs));
             let using_public_dns = public_dns.load(Ordering::Relaxed);
             let started = Instant::now();
             let res_id = || if resource.is_empty() { crate::playback_log::resource_id(&url) } else { resource.clone() };
@@ -146,6 +146,7 @@ async fn fetch_bytes_inner(url: &str, is_image: bool) -> Result<(String, Option<
                     deadline,
                     using_public_dns,
                     is_image,
+                    identity_encoding,
                 )
                 .await?;
                 status = Some(resp.status().as_u16());

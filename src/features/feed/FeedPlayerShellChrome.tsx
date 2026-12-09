@@ -340,37 +340,39 @@ export function FeedPlayerShellChrome({
         <div
           className={`absolute inset-x-0 z-30 ${scrubbing ? "" : "mobile-idle-chrome"}`}
           style={{
-            bottom: idle ? fsBottomBase : `calc(${fsBottomBase} + 50px)`,
+            bottom: fsBottomBase,
             paddingLeft: fsSafeLeft,
             paddingRight: fsSafeRight,
             height: 36,
-            transition: "bottom .2s cubic-bezier(.2,0,0,1), opacity .25s ease",
+            transform: idle ? "translate3d(0, 0, 0)" : "translate3d(0, -50px, 0)",
+            transition: "transform .2s cubic-bezier(.2,0,0,1), opacity .25s ease",
           }}>
           <div ref={barRef} data-seek-bar data-scrubbing={scrubbing || undefined} className="relative h-full" style={{ touchAction: "none" }}
             onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={(e) => onBarUp(e, false)} onPointerCancel={(e) => onBarUp(e, true)} onLostPointerCapture={(e) => onBarUp(e, true)}>
-            <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 rounded-full overflow-hidden"
+            <div className="absolute inset-x-0 top-1/2 rounded-full overflow-hidden"
               style={{
-                height: scrubbing ? 7 : 3,
+                height: 7,
+                transform: scrubbing ? "translate3d(0, -50%, 0) scaleY(1)" : "translate3d(0, -50%, 0) scaleY(0.43)",
                 background: scrubbing ? "rgba(255,255,255,.32)" : "rgba(255,255,255,.26)",
                 boxShadow: scrubbing ? "0 2px 12px rgba(0,0,0,.5)" : "none",
-                transition: "height .16s cubic-bezier(.2,0,0,1), background-color .16s ease, box-shadow .16s ease",
+                transition: "transform .16s cubic-bezier(.2,0,0,1), background-color .16s ease",
               }}>
-              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} className="h-full rounded-full"
+              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={active && fs && (!idle || scrubbing)} className="h-full rounded-full"
                 style={{
                   background: "var(--dyn-video-accent, #fff)",
                   boxShadow: scrubbing ? "0 0 12px var(--dyn-video-accent-glow, rgba(255,255,255,.55))" : "none",
-                  transition: scrubbing ? "none" : "transform .25s linear, background-color .16s ease",
+                  transition: scrubbing ? "none" : "background-color .16s ease",
                 }} />
             </div>
-            <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} position
+            <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={active && fs && (!idle || scrubbing)} position
               className="absolute top-1/2 rounded-full pointer-events-none"
               style={{
-                width: scrubbing ? 15 : 9,
-                height: scrubbing ? 15 : 9,
+                width: 15,
+                height: 15,
                 background: "var(--dyn-video-accent, #fff)",
-                transform: "translate(-50%, -50%)",
+                transform: scrubbing ? "translate(-50%, -50%) scale(1)" : "translate(-50%, -50%) scale(0.6)",
                 boxShadow: scrubbing ? "0 0 0 4px var(--dyn-video-accent-ring, rgba(255,255,255,.26)), 0 2px 8px rgba(0,0,0,.6)" : "0 0 8px rgba(0,0,0,.55)",
-                transition: "width .14s ease, height .14s ease, box-shadow .14s ease, background-color .16s ease",
+                transition: "transform .14s ease, background-color .16s ease",
               }} />
             {scrubbing && <ScrubTimePill previewStore={scrubPreview} fallbackPct={legacyPct} duration={duration} />}
           </div>
@@ -399,7 +401,7 @@ export function FeedPlayerShellChrome({
                 <INext size={16} />
               </Button>
             )}
-            <PlaybackTime clock={playbackClock} duration={duration} padMinutes className="mobile-fs-time flex-1 min-w-0 truncate text-[12px] font-semibold hg-ink-2 tabular-nums" />
+            <PlaybackTime clock={playbackClock} duration={duration} padMinutes active={active && fs && !idle} className="mobile-fs-time flex-1 min-w-0 truncate text-[12px] font-semibold hg-ink-2 tabular-nums" />
             <div className="ml-auto flex items-center gap-2 shrink-0">
               {kind === "video" && capabilities.detail.episodes && episodes.length > 1 && !isHidden("episodePicker") && (
                 landscapeStage ? (
@@ -513,6 +515,7 @@ export function FeedPlayerShellChrome({
 
           {duoSeatedActive && (
             <DuoSeatedDeck
+              active={duoSeatedActive}
               topStageHeight={duo.topStageHeight} hingeGap={duo.hingeGap}
               videoRef={videoRef} barRef={barRef} playbackClock={playbackClock}
               paused={paused} duration={duration} effRate={effRate}

@@ -37,6 +37,7 @@ pub(crate) const MAX_BROWSER_FETCH_WAIT_MS: u64 = 5_000;
 pub(crate) const MAX_BROWSER_FETCH_SELECTOR_BYTES: usize = 256;
 pub(crate) const INTERACTIVE_VERIFY_MAX_WAIT_MS: u64 = 90_000;
 pub(crate) const AUTO_SETTLE_GRACE_MS: u64 = 4_000;
+const REOPEN_INTERACTIVE_GRACE_MS: u64 = 800;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const FAST_FETCH_MAX_CONCURRENCY: usize = 2;
 const FAST_FETCH_COOLDOWN_SECS: u64 = 120;
@@ -138,6 +139,7 @@ struct SourceSession {
     interactive_open: AtomicBool,
     interactive_gen: AtomicU64,
     fast_challenge_streak: AtomicU64,
+    in_flight: AtomicU64,
     fast_sem: Arc<tokio::sync::Semaphore>,
     rw: tokio::sync::RwLock<WarmState>,
 }
@@ -149,6 +151,7 @@ impl SourceSession {
             interactive_open: AtomicBool::new(false),
             interactive_gen: AtomicU64::new(0),
             fast_challenge_streak: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
             fast_sem: Arc::new(tokio::sync::Semaphore::new(FAST_FETCH_MAX_CONCURRENCY)),
             rw: tokio::sync::RwLock::new(WarmState::default()),
         }
@@ -162,6 +165,16 @@ static SOURCE_SESSIONS: Lazy<Mutex<HashMap<String, Weak<SourceSession>>>> =
 /// Strong references retained ONLY while a source has a live warmed WebView session;
 /// cleared immediately on `clear_for_source` / `clear_all`.
 static WARMED_SESSIONS: Lazy<Mutex<HashMap<String, Arc<SourceSession>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Upper bound on concurrent live hidden browser_fetch sessions across sources.
+/// Evicts the least-recently-used non-active, non-interactive source when exceeded so
+/// testing/switching sources cannot accumulate idle hidden WebView processes.
+const MAX_LIVE_BROWSER_SESSIONS: usize = 2;
+
+/// Tracks every `source_id` that has touched the browser_fetch driver since its last clear,
+/// paired with its last-used timestamp for LRU eviction.
+static LIVE_SESSIONS_LRU: Lazy<Mutex<HashMap<String, Instant>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(any(target_os = "android", test))]
@@ -194,6 +207,29 @@ pub(crate) fn app_handle() -> Option<tauri::AppHandle> {
 
 pub(crate) fn is_browser_fetch_label(label: &str) -> bool {
     label.starts_with(BROWSER_FETCH_PREFIX)
+}
+
+/// Returns `true` while `source_id` currently has an interactive browser-mode verification UI open.
+pub(crate) fn is_interactive_open(source_id: &str) -> bool {
+    let session = {
+        let guard = SOURCE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(source_id).and_then(Weak::upgrade)
+    };
+    session.is_some_and(|s| s.interactive_open.load(Ordering::Acquire))
+}
+
+/// Returns `true` when a main-frame navigation targets an obvious challenge-platform reload or
+/// retry (rather than a post-clearance target redirect such as `__cf_chl_tk=`), so platform
+/// drivers keep the verification window open instead of flashing it closed mid-challenge.
+#[cfg_attr(not(all(desktop, not(target_env = "ohos"))), allow(dead_code))]
+pub(crate) fn is_challenge_retry_url(url: &url::Url) -> bool {
+    let path_lower = url.path().to_ascii_lowercase();
+    if path_lower.starts_with("/cdn-cgi/challenge") {
+        return true;
+    }
+    url.query_pairs().any(|(k, _)| {
+        k.eq_ignore_ascii_case("__cf_chl_rt_tk") || k.eq_ignore_ascii_case("__cf_chl_f_tk")
+    })
 }
 
 /// Shared evaluation result returned by all thin platform drivers.
@@ -283,6 +319,7 @@ pub(crate) struct BrowserFetchResponse {
     pub cookies: BTreeMap<String, String>,
     pub cookie_header: String,
     pub text: String,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -293,6 +330,7 @@ pub(crate) struct RawFetchOutcome {
     pub content_type: Option<String>,
     pub text: String,
     pub cookies: HashMap<String, String>,
+    pub user_agent: Option<String>,
     pub oversized: bool,
     pub error: Option<String>,
 }
@@ -312,6 +350,8 @@ struct DomSnapshot {
     oversized: bool,
     #[serde(default)]
     scrubbed: bool,
+    #[serde(default)]
+    user_agent: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -329,6 +369,8 @@ struct FastFetchPollPayload {
     ct: String,
     #[serde(default)]
     cf: String,
+    #[serde(default)]
+    ua: String,
     #[serde(default)]
     oversized: bool,
     #[serde(default)]
@@ -718,10 +760,15 @@ pub(crate) fn looks_like_challenge_page(status: u16, title: &str, html: &str) ->
         || title_lower.contains("checking your browser")
         || title_lower.contains("verifying you are human")
         || title_lower.contains("one more step")
+        || title_lower.contains("please wait")
+        || title_lower.contains("un instant")
+        || title_lower.contains("einen moment")
         || title_lower.contains("请稍候")
         || title_lower.contains("請稍候")
         || title_lower.contains("安全检查")
         || title_lower.contains("安全檢查")
+        || title_lower.contains("しばらくお待ちください")
+        || title_lower.contains("잠시만 기다리")
         || title_lower.contains("ddos-guard")
     {
         return true;
@@ -771,6 +818,49 @@ pub(crate) fn looks_like_challenge_page(status: u16, title: &str, html: &str) ->
     false
 }
 
+/// Detects whether a native HTTP response was intercepted by an anti-bot or Cloudflare
+/// challenge interstitial (avoiding false positives on JSON API 403s and passive `200 OK`
+/// telemetry scripts).
+pub(crate) fn is_http_challenge_response(
+    status: u16,
+    headers: &HashMap<String, String>,
+    body: &str,
+) -> bool {
+    if headers
+        .get("cf-mitigated")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("challenge"))
+    {
+        return true;
+    }
+    if looks_like_challenge_page(status, "", body) {
+        return true;
+    }
+    if matches!(status, 403 | 503) {
+        let is_cf_server = headers
+            .get("server")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("cloudflare"));
+        let is_json = headers
+            .get("content-type")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("json"))
+            || matches!(body.trim_start().as_bytes().first(), Some(b'{' | b'['));
+        if is_cf_server && !is_json && body.len() < 64 * 1024 {
+            let boundary = floor_char_boundary(body, 16 * 1024);
+            let head = body[..boundary].to_ascii_lowercase();
+            let looks_html = head.contains("<html") || head.contains("<!doctype");
+            if looks_html
+                && (headers.contains_key("cf-ray")
+                    || head.contains("cloudflare")
+                    || head.contains("ray id")
+                    || head.contains("challenge")
+                    || head.contains("enable javascript"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Harmonizes the outer challenge shell with HGhubX's active theme, isolates ONLY the
 /// verification widget (hiding site banners/domain copy/Ray ID footers without altering
 /// cross-origin iframes or closed Shadow DOM hosts), and installs an outgoing `beforeunload`
@@ -815,7 +905,7 @@ fn needs_custom_header_refetch(safe_headers: &BTreeMap<String, String>) -> bool 
 pub(crate) fn build_dom_snapshot_script(wait_for_selector: Option<&str>) -> String {
     let sel_json = serde_json::to_string(&wait_for_selector).unwrap_or_else(|_| "null".into());
     format!(
-        r#"(function(sel){{try{{var d=document.documentElement;var scrubbed=Boolean(d&&d.getAttribute('data-hg-bf-scrub')==='1');var h=d?d.outerHTML:'';var max={max};var oversized=false;if(h.length>max){{oversized=true;}}else if(h.length>{fast_safe}){{var bytes=typeof TextEncoder==='function'?new TextEncoder().encode(h).length:unescape(encodeURIComponent(h)).length;oversized=bytes>max;}}var found=!sel;if(sel){{try{{found=Boolean(document.querySelector(sel));}}catch(_){{found=false;}}}}return JSON.stringify({{title:String(document.title||''),readyState:String(document.readyState||''),html:oversized?'':h,selectorFound:found,oversized:oversized,scrubbed:scrubbed}});}}catch(e){{return JSON.stringify({{title:'',readyState:'',html:'',selectorFound:false,oversized:false,scrubbed:false}});}}}})({sel_json})"#,
+        r#"(function(sel){{try{{var d=document.documentElement;var scrubbed=Boolean(d&&d.getAttribute('data-hg-bf-scrub')==='1');var h=d?d.outerHTML:'';var max={max};var oversized=false;if(h.length>max){{oversized=true;}}else if(h.length>{fast_safe}){{var bytes=typeof TextEncoder==='function'?new TextEncoder().encode(h).length:unescape(encodeURIComponent(h)).length;oversized=bytes>max;}}var found=!sel;if(sel){{try{{found=Boolean(document.querySelector(sel));}}catch(_){{found=false;}}}}return JSON.stringify({{title:String(document.title||''),readyState:String(document.readyState||''),html:oversized?'':h,selectorFound:found,oversized:oversized,scrubbed:scrubbed,userAgent:String(navigator.userAgent||'')}});}}catch(e){{return JSON.stringify({{title:'',readyState:'',html:'',selectorFound:false,oversized:false,scrubbed:false,userAgent:''}});}}}})({sel_json})"#,
         max = MAX_RESPONSE_BYTES,
         fast_safe = MAX_RESPONSE_BYTES / 3,
     )
@@ -831,7 +921,7 @@ fn build_fast_fetch_start_script(
     let url_json = serde_json::to_string(target_url).unwrap_or_else(|_| "\"\"".into());
     let hdrs_json = serde_json::to_string(safe_headers).unwrap_or_else(|_| "{}".into());
     format!(
-        r#"(function(tid,targetUrl,hdrs,timeoutMs,maxBytes){{try{{var sym=Symbol.for('__hg_bf_t');var map=window[sym];if(!map){{map=Object.create(null);window[sym]=map;}}var entry={{done:false}};map[tid]=entry;var opts={{method:'GET',credentials:'include',redirect:'follow'}};var h=Object.create(null);var hasH=false;var hasAccept=false;var isXhr=false;for(var k in hdrs){{if(!Object.prototype.hasOwnProperty.call(hdrs,k))continue;if(k==='referer'){{opts.referrer=hdrs[k];continue;}}if(k==='accept')hasAccept=true;if(k==='x-requested-with')isXhr=true;h[k]=hdrs[k];hasH=true;}}if(!hasAccept){{h['accept']=isXhr?'text/html, */*; q=0.01':'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';hasH=true;}}if(hasH)opts.headers=h;var ctrl=typeof AbortController==='function'?new AbortController():null;var timer=null;if(ctrl){{opts.signal=ctrl.signal;timer=setTimeout(function(){{try{{ctrl.abort();}}catch(_){{}}}},timeoutMs);}}var sweep=setTimeout(function(){{try{{delete map[tid];}}catch(_){{}}}},timeoutMs+5000);var finish=function(res){{if(timer!==null){{clearTimeout(timer);timer=null;}}if(!entry.done){{entry.done=true;res.done=true;map[tid]=res;}}}};var decodeBytes=function(u8){{if(!u8||u8.byteLength===0)return '';if(typeof TextDecoder==='function'){{return new TextDecoder('utf-8',{{fatal:false}}).decode(u8);}}var parts=[];for(var i=0;i<u8.length;i+=8192){{parts.push(String.fromCharCode.apply(null,u8.subarray(i,i+8192)));}}return decodeURIComponent(escape(parts.join('')));}};fetch(targetUrl,opts).then(function(resp){{var status=Number(resp.status)||0;var url=String(resp.url||'');var ct='';var cf='';var cl=0;try{{ct=String(resp.headers.get('content-type')||'');}}catch(_){{}}try{{cf=String(resp.headers.get('cf-mitigated')||'');}}catch(_){{}}try{{cl=Number(resp.headers.get('content-length')||0)||0;}}catch(_){{}}if(cl>maxBytes){{if(ctrl){{try{{ctrl.abort();}}catch(_){{}}}}finish({{status:status,url:url,ct:ct,cf:cf,oversized:true,body:''}});return;}}if(resp.body&&typeof resp.body.getReader==='function'){{var reader=resp.body.getReader();var chunks=[];var total=0;var pump=function(){{return reader.read().then(function(step){{if(step.done){{var merged=new Uint8Array(total);var off=0;for(var i=0;i<chunks.length;i++){{merged.set(chunks[i],off);off+=chunks[i].byteLength;}}finish({{status:status,url:url,ct:ct,cf:cf,oversized:false,body:decodeBytes(merged)}});return;}}var chunk=step.value;if(chunk&&chunk.byteLength){{total+=chunk.byteLength;if(total>maxBytes){{try{{reader.cancel();}}catch(_){{}}if(ctrl){{try{{ctrl.abort();}}catch(_){{}}}}finish({{status:status,url:url,ct:ct,cf:cf,oversized:true,body:''}});return;}}chunks.push(chunk);}}return pump();}});}};return pump();}}return resp.arrayBuffer().then(function(buf){{if(buf.byteLength>maxBytes){{finish({{status:status,url:url,ct:ct,cf:cf,oversized:true,body:''}});return;}}finish({{status:status,url:url,ct:ct,cf:cf,oversized:false,body:decodeBytes(new Uint8Array(buf))}});}});}}).catch(function(e){{finish({{netError:String((e&&(e.name||e.message))||'fetch_error')}});}});void sweep;return 'started';}}catch(e){{return 'err:'+String((e&&e.message)||e);}}}})({tid_json},{url_json},{hdrs_json},{timeout_ms},{MAX_RESPONSE_BYTES})"#,
+        r#"(function(tid,targetUrl,hdrs,timeoutMs,maxBytes){{try{{var sym=Symbol.for('__hg_bf_t');var map=window[sym];if(!map){{map=Object.create(null);window[sym]=map;}}var entry={{done:false}};map[tid]=entry;var ua=String(navigator.userAgent||'');var opts={{method:'GET',credentials:'include',redirect:'follow'}};var h=Object.create(null);var hasH=false;var hasAccept=false;var isXhr=false;for(var k in hdrs){{if(!Object.prototype.hasOwnProperty.call(hdrs,k))continue;if(k==='referer'){{opts.referrer=hdrs[k];continue;}}if(k==='accept')hasAccept=true;if(k==='x-requested-with')isXhr=true;h[k]=hdrs[k];hasH=true;}}if(!hasAccept){{h['accept']=isXhr?'text/html, */*; q=0.01':'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';hasH=true;}}if(hasH)opts.headers=h;var ctrl=typeof AbortController==='function'?new AbortController():null;var timer=null;if(ctrl){{opts.signal=ctrl.signal;timer=setTimeout(function(){{try{{ctrl.abort();}}catch(_){{}}}},timeoutMs);}}var sweep=setTimeout(function(){{try{{delete map[tid];}}catch(_){{}}}},timeoutMs+5000);var finish=function(res){{if(timer!==null){{clearTimeout(timer);timer=null;}}if(!entry.done){{entry.done=true;res.done=true;res.ua=ua;map[tid]=res;}}}};var decodeBytes=function(u8){{if(!u8||u8.byteLength===0)return '';if(typeof TextDecoder==='function'){{return new TextDecoder('utf-8',{{fatal:false}}).decode(u8);}}var parts=[];for(var i=0;i<u8.length;i+=8192){{parts.push(String.fromCharCode.apply(null,u8.subarray(i,i+8192)));}}return decodeURIComponent(escape(parts.join('')));}};fetch(targetUrl,opts).then(function(resp){{var status=Number(resp.status)||0;var url=String(resp.url||'');var ct='';var cf='';var cl=0;try{{ct=String(resp.headers.get('content-type')||'');}}catch(_){{}}try{{cf=String(resp.headers.get('cf-mitigated')||'');}}catch(_){{}}try{{cl=Number(resp.headers.get('content-length')||0)||0;}}catch(_){{}}if(cl>maxBytes){{if(ctrl){{try{{ctrl.abort();}}catch(_){{}}}}finish({{status:status,url:url,ct:ct,cf:cf,oversized:true,body:''}});return;}}if(resp.body&&typeof resp.body.getReader==='function'){{var reader=resp.body.getReader();var chunks=[];var total=0;var pump=function(){{return reader.read().then(function(step){{if(step.done){{var merged=new Uint8Array(total);var off=0;for(var i=0;i<chunks.length;i++){{merged.set(chunks[i],off);off+=chunks[i].byteLength;}}finish({{status:status,url:url,ct:ct,cf:cf,oversized:false,body:decodeBytes(merged)}});return;}}var chunk=step.value;if(chunk&&chunk.byteLength){{total+=chunk.byteLength;if(total>maxBytes){{try{{reader.cancel();}}catch(_){{}}if(ctrl){{try{{ctrl.abort();}}catch(_){{}}}}finish({{status:status,url:url,ct:ct,cf:cf,oversized:true,body:''}});return;}}chunks.push(chunk);}}return pump();}});}};return pump();}}return resp.arrayBuffer().then(function(buf){{if(buf.byteLength>maxBytes){{finish({{status:status,url:url,ct:ct,cf:cf,oversized:true,body:''}});return;}}finish({{status:status,url:url,ct:ct,cf:cf,oversized:false,body:decodeBytes(new Uint8Array(buf))}});}});}}).catch(function(e){{finish({{netError:String((e&&(e.name||e.message))||'fetch_error')}});}});void sweep;return 'started';}}catch(e){{return 'err:'+String((e&&e.message)||e);}}}})({tid_json},{url_json},{hdrs_json},{timeout_ms},{MAX_RESPONSE_BYTES})"#,
     )
 }
 
@@ -842,7 +932,7 @@ fn build_fast_fetch_poll_script(tid: &str) -> String {
     )
 }
 
-const DOM_SCRUB_SCRIPT: &str = r#"(function(){try{window.stop();}catch(_){}try{var maxId=setTimeout(function(){},0);var start=Math.max(0,maxId-2000);for(var i=start;i<=maxId;i++){try{clearTimeout(i);}catch(_){}try{clearInterval(i);}catch(_){}}}catch(_){}try{var media=document.querySelectorAll('video,audio,iframe');for(var j=0;j<media.length;j++){var el=media[j];try{if(el.pause)el.pause();}catch(_){}try{el.removeAttribute('src');if(el.load)el.load();}catch(_){}try{if(el.parentNode)el.parentNode.removeChild(el);}catch(_){}}}catch(_){}var wrote=false;try{document.open();document.write('<!doctype html><html data-hg-bf-scrub="1"><head><meta charset="utf-8"><title></title></head><body></body></html>');document.close();wrote=Boolean(document.documentElement&&document.documentElement.getAttribute('data-hg-bf-scrub')==='1');}catch(_){try{if(document.documentElement){document.documentElement.setAttribute('data-hg-bf-scrub','1');}}catch(__){}}return wrote?'ok':'no';})()"#;
+const DOM_SCRUB_SCRIPT: &str = r#"(function(){try{window.stop();}catch(_){}try{var maxId=setTimeout(function(){},0);var start=Math.max(0,maxId-2000);for(var i=start;i<=maxId;i++){try{clearTimeout(i);}catch(_){}try{clearInterval(i);}catch(_){}}}catch(_){}try{if(typeof requestAnimationFrame==='function'&&typeof cancelAnimationFrame==='function'){var maxRaf=requestAnimationFrame(function(){});var rStart=Math.max(0,maxRaf-500);for(var r=rStart;r<=maxRaf;r++){try{cancelAnimationFrame(r);}catch(_){}}}}catch(_){}try{var media=document.querySelectorAll('video,audio,iframe');for(var j=0;j<media.length;j++){var el=media[j];try{if(el.pause)el.pause();}catch(_){}try{el.removeAttribute('src');if(el.load)el.load();}catch(_){}try{if(el.parentNode)el.parentNode.removeChild(el);}catch(_){}}}catch(_){}var wrote=false;try{document.open();document.write('<!doctype html><html data-hg-bf-scrub="1"><head><meta charset="utf-8"><title></title></head><body></body></html>');document.close();wrote=Boolean(document.documentElement&&document.documentElement.getAttribute('data-hg-bf-scrub')==='1');}catch(_){try{if(document.documentElement){document.documentElement.setAttribute('data-hg-bf-scrub','1');}}catch(__){}}return wrote?'ok':'no';})()"#;
 
 fn map_driver_error(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -963,6 +1053,11 @@ pub(crate) fn finalize_response(
     let mut headers = HashMap::new();
     headers.insert("content-type".to_string(), content_type);
 
+    let user_agent = raw
+        .user_agent
+        .as_deref()
+        .and_then(super::clearance::sanitize_user_agent);
+
     Ok(BrowserFetchResponse {
         ok: (200..300).contains(&status),
         status,
@@ -971,6 +1066,7 @@ pub(crate) fn finalize_response(
         cookies: filtered_cookies,
         cookie_header,
         text: raw.text,
+        user_agent,
     })
 }
 
@@ -986,6 +1082,10 @@ fn session_for_source(source_id: &str) -> Arc<SourceSession> {
 }
 
 fn invalidate_session_state(source_id: &str) {
+    {
+        let mut lru = LIVE_SESSIONS_LRU.lock().unwrap_or_else(|e| e.into_inner());
+        lru.remove(source_id);
+    }
     let warmed = {
         let mut w = WARMED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         w.remove(source_id)
@@ -1016,6 +1116,10 @@ fn invalidate_session_state(source_id: &str) {
 
 fn invalidate_all_session_states() {
     let new_global = GLOBAL_CLEAR_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    {
+        let mut lru = LIVE_SESSIONS_LRU.lock().unwrap_or_else(|e| e.into_inner());
+        lru.clear();
+    }
     let drained: Vec<Arc<SourceSession>> = {
         let mut w = WARMED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         w.drain().map(|(_, s)| s).collect()
@@ -1092,6 +1196,65 @@ pub(crate) fn on_window_destroyed(label: &str) {
     #[cfg(not(all(desktop, not(target_env = "ohos"))))]
     {
         let _ = label;
+    }
+}
+
+fn is_live_session(source_id: &str) -> bool {
+    let lru = LIVE_SESSIONS_LRU.lock().unwrap_or_else(|e| e.into_inner());
+    lru.contains_key(source_id)
+}
+
+fn touch_live_session_and_evict(source_id: &str) {
+    let evict_ids: Vec<String> = {
+        let mut lru = LIVE_SESSIONS_LRU.lock().unwrap_or_else(|e| e.into_inner());
+        lru.insert(source_id.to_string(), Instant::now());
+        if lru.len() <= MAX_LIVE_BROWSER_SESSIONS {
+            Vec::new()
+        } else {
+            let active_id = super::commands::active_source_id_opt();
+            let sessions_guard = SOURCE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut candidates: Vec<(Instant, String)> = lru
+                .iter()
+                .filter(|(id, _)| {
+                    id.as_str() != source_id
+                        && active_id.as_deref() != Some(id.as_str())
+                        && !sessions_guard
+                            .get(id.as_str())
+                            .and_then(Weak::upgrade)
+                            .is_some_and(|s| {
+                                s.interactive_open.load(Ordering::Acquire)
+                                    || s.in_flight.load(Ordering::Acquire) > 0
+                            })
+                })
+                .map(|(id, ts)| (*ts, id.clone()))
+                .collect();
+            drop(sessions_guard);
+            candidates.sort_by_key(|(ts, _)| *ts);
+            let excess = lru.len().saturating_sub(MAX_LIVE_BROWSER_SESSIONS);
+            let picked: Vec<String> = candidates
+                .into_iter()
+                .take(excess)
+                .map(|(_, id)| id)
+                .collect();
+            for id in &picked {
+                lru.remove(id);
+            }
+            picked
+        }
+    };
+    for id in evict_ids {
+        clear_for_source(None, &id);
+    }
+}
+
+pub(crate) fn clear_if_touched(app: Option<&tauri::AppHandle>, source_id: &str) {
+    let touched = is_live_session(source_id)
+        || WARMED_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(source_id);
+    if touched {
+        clear_for_source(app, source_id);
     }
 }
 
@@ -1936,48 +2099,120 @@ async fn attempt_fast_fetch(
             content_type,
             text: payload.body,
             cookies,
+            user_agent: super::clearance::sanitize_user_agent(&payload.ua),
             oversized: false,
             error: None,
         }));
     }
 }
 
+async fn park_blank_or_clear(source_id: &str) {
+    let parked = {
+        #[cfg(all(desktop, not(target_env = "ohos")))]
+        {
+            browser_fetch_desktop::park_blank(source_id)
+        }
+        #[cfg(target_os = "ios")]
+        {
+            tokio::time::timeout(
+                Duration::from_millis(1_500),
+                crate::ios_browser_fetch::navigate(
+                    source_id,
+                    "about:blank",
+                    &[],
+                    &BTreeMap::new(),
+                    "",
+                ),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok())
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            tokio::time::timeout(
+                Duration::from_millis(1_500),
+                crate::ohos_window::bf_navigate(
+                    source_id,
+                    "about:blank",
+                    &[],
+                    &BTreeMap::new(),
+                    "",
+                ),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok())
+        }
+        #[cfg(target_os = "android")]
+        {
+            let mut payload = serde_json::Map::new();
+            payload.insert("op".into(), serde_json::Value::String("navigate".into()));
+            payload.insert("sourceId".into(), serde_json::Value::String(source_id.into()));
+            payload.insert("url".into(), serde_json::Value::String("about:blank".into()));
+            payload.insert("allowedOrigins".into(), serde_json::Value::Array(Vec::new()));
+            payload.insert("cookies".into(), serde_json::Value::Object(serde_json::Map::new()));
+            payload.insert("title".into(), serde_json::Value::String(String::new()));
+            android_rpc(payload, Duration::from_millis(1_500), None, None)
+                .await
+                .is_ok_and(|r| r.ok)
+        }
+    };
+    if !parked {
+        clear_for_source(None, source_id);
+    }
+}
+
 async fn best_effort_scrub(source_id: &str) {
     let timeout = Duration::from_millis(1_500);
-    #[cfg(all(desktop, not(target_env = "ohos")))]
-    {
-        let _ = tokio::time::timeout(
-            timeout,
-            browser_fetch_desktop::eval_js(source_id, DOM_SCRUB_SCRIPT),
-        )
-        .await;
-    }
-    #[cfg(target_os = "ios")]
-    {
-        let _ = tokio::time::timeout(
-            timeout,
-            crate::ios_browser_fetch::eval_js(source_id, DOM_SCRUB_SCRIPT),
-        )
-        .await;
-    }
-    #[cfg(target_env = "ohos")]
-    {
-        let _ = tokio::time::timeout(
-            timeout,
-            crate::ohos_window::bf_eval_js(source_id, DOM_SCRUB_SCRIPT),
-        )
-        .await;
-    }
-    #[cfg(target_os = "android")]
-    {
-        let mut payload = serde_json::Map::new();
-        payload.insert("op".into(), serde_json::Value::String("eval".into()));
-        payload.insert("sourceId".into(), serde_json::Value::String(source_id.into()));
-        payload.insert(
-            "script".into(),
-            serde_json::Value::String(DOM_SCRUB_SCRIPT.into()),
-        );
-        let _ = android_rpc(payload, timeout, None, None).await;
+    let scrubbed = {
+        #[cfg(all(desktop, not(target_env = "ohos")))]
+        {
+            tokio::time::timeout(
+                timeout,
+                browser_fetch_desktop::eval_js(source_id, DOM_SCRUB_SCRIPT),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|ev| ev.value.as_deref() == Some("ok"))
+        }
+        #[cfg(target_os = "ios")]
+        {
+            tokio::time::timeout(
+                timeout,
+                crate::ios_browser_fetch::eval_js(source_id, DOM_SCRUB_SCRIPT),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|ev| ev.value.as_deref() == Some("ok"))
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            tokio::time::timeout(
+                timeout,
+                crate::ohos_window::bf_eval_js(source_id, DOM_SCRUB_SCRIPT),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|ev| ev.value.as_deref() == Some("ok"))
+        }
+        #[cfg(target_os = "android")]
+        {
+            let mut payload = serde_json::Map::new();
+            payload.insert("op".into(), serde_json::Value::String("eval".into()));
+            payload.insert("sourceId".into(), serde_json::Value::String(source_id.into()));
+            payload.insert(
+                "script".into(),
+                serde_json::Value::String(DOM_SCRUB_SCRIPT.into()),
+            );
+            android_rpc(payload, timeout, None, None)
+                .await
+                .is_ok_and(|res| res.ok && res.value.as_deref() == Some("ok"))
+        }
+    };
+    if !scrubbed && is_live_session(source_id) {
+        park_blank_or_clear(source_id).await;
     }
 }
 
@@ -2395,8 +2630,13 @@ async fn run_full_page_warmup(
             ever_saw_challenge = true;
             challenge_cleared_polls = 0;
             let first = *challenge_first_seen.get_or_insert(now);
+            let grace_ms = if visible_guard.ever_shown {
+                REOPEN_INTERACTIVE_GRACE_MS
+            } else {
+                AUTO_SETTLE_GRACE_MS
+            };
             if !visible_guard.shown
-                && now.duration_since(first) >= Duration::from_millis(AUTO_SETTLE_GRACE_MS)
+                && now.duration_since(first) >= Duration::from_millis(grace_ms)
             {
                 if !req.allow_interactive {
                     visible_guard.abort_cleanup().await;
@@ -2463,9 +2703,18 @@ async fn run_full_page_warmup(
             continue;
         }
 
-        // Silently hide the verification UI as soon as the page leaves the challenge state,
+        let is_blank_transition = snap.html.len() < CHALLENGE_MIN_SETTLED_HTML_BYTES
+            && snap.title.trim().is_empty()
+            && !looks_like_pre_wrapped_text(&snap.html);
+
+        // Silently hide the verification UI once the page has genuinely left the challenge state
+        // (never on 403/429/503 statuses, mid-reload blank frames, or partial `interactive` chunks),
         // BEFORE waiting for stability polls or `wait_ms`, so target HTML never flashes visibly.
-        if visible_guard.shown && !matches!(eval.status, 403 | 429 | 503) {
+        if visible_guard.shown
+            && !matches!(eval.status, 403 | 429 | 503)
+            && !is_blank_transition
+            && snap.ready_state == "complete"
+        {
             visible_guard.hide_now().await;
         }
 
@@ -2476,10 +2725,7 @@ async fn run_full_page_warmup(
                 challenge_cleared_polls = 0;
                 continue;
             }
-            if snap.html.len() < CHALLENGE_MIN_SETTLED_HTML_BYTES
-                && snap.title.trim().is_empty()
-                && !looks_like_pre_wrapped_text(&snap.html)
-            {
+            if is_blank_transition {
                 challenge_cleared_polls = 0;
                 continue;
             }
@@ -2606,7 +2852,6 @@ async fn run_full_page_warmup(
                 && native_url_matches_origin(&ev.native_url, &final_origin)
         }
         Err(_) => {
-            best_effort_scrub(&req.source_id).await;
             visible_guard.disarm_scrub();
             false
         }
@@ -2694,6 +2939,18 @@ async fn run_full_page_warmup(
         HashMap::new()
     };
 
+    // If post-warmup DOM scrub failed, never leave an un-scrubbed target page live inside the
+    // hidden WebView (its JS timers/rAF/WebGL would burn CPU indefinitely). Park on `about:blank`
+    // (preserving solved cookies) or tear down the session if parking fails.
+    if !scrub_ok
+        && session.clear_epoch.load(Ordering::Acquire) == start_clear_epoch
+        && GLOBAL_CLEAR_EPOCH.load(Ordering::Acquire) == start_global_epoch
+    {
+        state.warmed_origin = None;
+        state.webview_touched = false;
+        park_blank_or_clear(&req.source_id).await;
+    }
+
     Ok(RawFetchOutcome {
         ok: true,
         status: final_eval.status,
@@ -2701,6 +2958,7 @@ async fn run_full_page_warmup(
         content_type: Some("text/html; charset=utf-8".to_string()),
         text: final_snap.html,
         cookies,
+        user_agent: super::clearance::sanitize_user_agent(&final_snap.user_agent),
         oversized: final_snap.oversized,
         error: None,
     })
@@ -2788,10 +3046,39 @@ async fn acquire_write_guard<'a>(
     }
 }
 
+struct InFlightGuard {
+    source_id: String,
+    session: Arc<SourceSession>,
+}
+
+impl InFlightGuard {
+    fn new(source_id: &str, session: &Arc<SourceSession>) -> Self {
+        session.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self {
+            source_id: source_id.to_string(),
+            session: Arc::clone(session),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let prev = self.session.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            #[cfg(target_os = "windows")]
+            browser_fetch_desktop::schedule_idle_suspend(&self.source_id);
+            #[cfg(not(target_os = "windows"))]
+            let _ = &self.source_id;
+        }
+    }
+}
+
 /// Entry point called from the QuickJS host (`host.browserFetch` or `network.mode = "browser"`).
 pub(crate) async fn execute(req: BrowserFetchRequest) -> Result<BrowserFetchResponse, String> {
     let plan = validate_request(&req)?;
     let session = session_for_source(&req.source_id);
+    let _in_flight = InFlightGuard::new(&req.source_id, &session);
+    touch_live_session_and_evict(&req.source_id);
     let req_started = Instant::now();
 
     let mut observed_epoch: u64 = 0;
@@ -3091,6 +3378,7 @@ mod tests {
             content_type: None,
             text: "x".repeat(MAX_RESPONSE_BYTES + 1),
             cookies: HashMap::new(),
+            user_agent: None,
             oversized: false,
             error: None,
         };
@@ -3109,6 +3397,7 @@ mod tests {
             content_type: Some("application/json; charset=utf-8".into()),
             text: "{\"ok\":true}".into(),
             cookies: cookies.clone(),
+            user_agent: None,
             oversized: false,
             error: None,
         };
@@ -3128,6 +3417,7 @@ mod tests {
             content_type: None,
             text: "<html>ok</html>".into(),
             cookies,
+            user_agent: None,
             oversized: false,
             error: None,
         };
@@ -3158,6 +3448,7 @@ mod tests {
                 content_type: None,
                 text: "<html>ok</html>".into(),
                 cookies: cookies2,
+                user_agent: None,
                 oversized: false,
                 error: None,
             },

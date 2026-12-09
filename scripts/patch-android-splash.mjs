@@ -597,9 +597,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import java.io.File
 import java.lang.ref.WeakReference
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
@@ -610,6 +611,9 @@ class MainActivity : TauriActivity() {
     const val EXTRA_FORWARDED_DEEP_LINK = "com.hghubx.app.forwardedDeepLink"
     private val activeLock = Any()
     private var primaryRef: WeakReference<MainActivity>? = null
+    private val hapticExecutor = Executors.newSingleThreadExecutor { runnable ->
+      Thread(runnable, "hghubx-haptic").apply { isDaemon = true }
+    }
 
     fun activeInstance(): MainActivity? = synchronized(activeLock) {
       primaryRef?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
@@ -630,15 +634,25 @@ class MainActivity : TauriActivity() {
   private var isDuplicateInstance = false
   private var barsStyle = ""
   private var imeBottom = 0
+  private var lastLayoutImeBottom = -1
+  private var lastLayoutWebViewHeight = -1
+  private var pendingImeLayoutCheck = false
+  private val webViewScreenPos = IntArray(2)
   private var hookedWebView: WebView? = null
   private var insetsRetriesScheduledFor: WebView? = null
+  private var insetsAppliedFor: WebView? = null
+  private val insetsRetryRunnables = ArrayList<Runnable>(3)
   private var lastPushedInsetsScript = ""
   private var lastPushedInsetsWebView: WebView? = null
+  private val deepLinkLock = Any()
   @Volatile private var pendingDeepLink: String? = null
   private var deepLinkGen = 0L
+  private var deepLinkDeliveredGen = 0L
+  private var deepLinkDeliveredWebView: WebView? = null
   private var backWebView: WebView? = null
   private var backRequest = 0L
   private var pendingUpdateInstall = false
+  @Volatile private var lastUpdateInstallDiag = ""
   @Volatile private var lastSystemBarDark = true
   @Volatile private var orientationToken = 0L
   @Volatile private var portraitWaitPending = false
@@ -649,6 +663,8 @@ class MainActivity : TauriActivity() {
   private var pipNotifiedActive = false
   private var pipExitedAwaitingResume = false
   private var webViewKeptResumedForPip = false
+  private var webViewKeptResumedForBrowserFetch = false
+  private var webViewTimersPaused = false
   private val mainHandler = Handler(Looper.getMainLooper())
   private var bgResumeToken = 0
   private val mediaDispatcherToken = Any()
@@ -658,6 +674,24 @@ class MainActivity : TauriActivity() {
   private fun currentWebView(): WebView? {
     return (backWebView?.takeIf { it.isAttachedToWindow }
       ?: findWebView(window.decorView)).also { if (it != null) backWebView = it }
+  }
+
+  private fun wakeMainWebView(wv: WebView?) {
+    if (wv == null) return
+    if (webViewTimersPaused) {
+      webViewTimersPaused = false
+      try { wv.resumeTimers() } catch (_: Throwable) {}
+    }
+    try { wv.onResume() } catch (_: Throwable) {}
+  }
+
+  private fun suspendMainWebView(wv: WebView?, pauseTimers: Boolean) {
+    if (wv == null) return
+    try { wv.onPause() } catch (_: Throwable) {}
+    if (pauseTimers && !webViewTimersPaused) {
+      webViewTimersPaused = true
+      try { wv.pauseTimers() } catch (_: Throwable) {}
+    }
   }
 
   private fun moveToBackgroundOrPip() {
@@ -680,7 +714,7 @@ class MainActivity : TauriActivity() {
           return@postDelayed
         }
         val wv = currentWebView() ?: return@postDelayed
-        try { wv.onResume() } catch (_: Throwable) {}
+        wakeMainWebView(wv)
         dispatchMediaAction("bg_resume", null, null)
       }, delay)
     }
@@ -693,7 +727,7 @@ class MainActivity : TauriActivity() {
       val inPip = inNativePip || (::pipHelper.isInitialized && pipHelper.isInPipMode(this))
       if ((backgroundPlayActive || inPip || action == "play" || action == "toggle") &&
           !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-        try { wv.onResume() } catch (_: Throwable) {}
+        wakeMainWebView(wv)
       }
       val detail = JSONObject().put("action", action)
       if (positionMs != null) detail.put("positionMs", positionMs)
@@ -717,7 +751,7 @@ class MainActivity : TauriActivity() {
       }
       if (active) {
         webViewKeptResumedForPip = true
-        try { wv.onResume() } catch (_: Throwable) {}
+        wakeMainWebView(wv)
       } else if (!inNativePip && (backgroundPlayActive || !dismissed)) {
         webViewKeptResumedForPip = false
       }
@@ -730,7 +764,7 @@ class MainActivity : TauriActivity() {
             webViewKeptResumedForPip = false
             if (dismissed && !backgroundPlayActive && !isFinishing && !isDestroyed &&
                 !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-              try { wv.onPause() } catch (_: Throwable) {}
+              suspendMainWebView(wv, pauseTimers = !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
             }
           }
         }
@@ -739,7 +773,7 @@ class MainActivity : TauriActivity() {
           webViewKeptResumedForPip = false
           if (dismissed && !backgroundPlayActive && !isFinishing && !isDestroyed &&
               !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            try { wv.onPause() } catch (_: Throwable) {}
+            suspendMainWebView(wv, pauseTimers = !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
           }
         }
       }
@@ -794,35 +828,16 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun dirBytes(file: File?, depth: Int = 0): Long {
-    if (file == null || depth > 8) return 0L
-    val list = file.listFiles() ?: return if (file.isFile) file.length() else 0L
-    var total = 0L
-    for (child in list) {
-      if (child.isDirectory) total += dirBytes(child, depth + 1)
-      else if (child.isFile) total += child.length()
-    }
-    return total
-  }
-
   private inner class CacheBridge(private val webView: WebView) {
     @JavascriptInterface
     fun clearWebCache(): Long {
       return try {
-        val root = cacheDir
-        val before = dirBytes(root)
-        val latch = CountDownLatch(1)
         webView.post {
           try {
             webView.clearCache(true)
-          } finally {
-            latch.countDown()
-          }
+          } catch (_: Throwable) {}
         }
-        latch.await(3, TimeUnit.SECONDS)
-        try { Thread.sleep(180) } catch (_: InterruptedException) {}
-        val after = dirBytes(root)
-        (before - after).coerceAtLeast(0L)
+        0L
       } catch (_: Throwable) {
         -1L
       }
@@ -830,33 +845,88 @@ class MainActivity : TauriActivity() {
   }
 
   private class HapticBridge(private val context: Context) {
+    private val pendingPulse = AtomicLong(0L)
+    @Volatile private var initialized = false
+    private var cachedVibrator: Vibrator? = null
+    private var cachedHasVibrator = false
+    private var cachedHasAmplitude = false
+
     @Suppress("DEPRECATION")
-    @JavascriptInterface
-    fun vibrate(durationMs: Int, amplitude: Int) {
+    private fun ensureVibrator() {
+      if (initialized) return
       try {
-        val ms = durationMs.coerceIn(1, 80).toLong()
-        val amp = amplitude.coerceIn(1, 255)
         val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
           vm?.defaultVibrator
         } else {
           context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-        } ?: return
-        if (!vibrator.hasVibrator()) return
+        }
+        val hasVib = vibrator?.hasVibrator() == true
+        val hasAmp = hasVib && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vibrator!!.hasAmplitudeControl()
+        cachedVibrator = if (hasVib) vibrator else null
+        cachedHasVibrator = hasVib
+        cachedHasAmplitude = hasAmp
+      } catch (_: Throwable) {
+        cachedVibrator = null
+        cachedHasVibrator = false
+        cachedHasAmplitude = false
+      } finally {
+        initialized = true
+      }
+    }
+
+    @Suppress("DEPRECATION")
+    private val dispatchTask = Runnable {
+      val packed = pendingPulse.getAndSet(0L)
+      if (packed == 0L) return@Runnable
+      try {
+        ensureVibrator()
+        val vibrator = cachedVibrator ?: return@Runnable
+        if (!cachedHasVibrator) return@Runnable
+        val ms = (packed ushr 16).coerceIn(1L, 80L)
+        val amp = (packed and 0xFFFFL).toInt().coerceIn(1, 255)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          val effAmp = if (vibrator.hasAmplitudeControl()) amp else VibrationEffect.DEFAULT_AMPLITUDE
+          val effAmp = if (cachedHasAmplitude) amp else VibrationEffect.DEFAULT_AMPLITUDE
           vibrator.vibrate(VibrationEffect.createOneShot(ms, effAmp))
         } else {
           vibrator.vibrate(ms)
         }
       } catch (_: Throwable) {}
     }
+
+    @JavascriptInterface
+    fun vibrate(durationMs: Int, amplitude: Int) {
+      try {
+        val ms = durationMs.coerceIn(1, 80)
+        val amp = amplitude.coerceIn(1, 255)
+        val packed = (ms.toLong() shl 16) or amp.toLong()
+        if (pendingPulse.getAndSet(packed) == 0L) {
+          hapticExecutor.execute(dispatchTask)
+        }
+      } catch (_: Throwable) {}
+    }
+  }
+
+  private fun recordUpdateInstall(outcome: String, reason: String): String {
+    lastUpdateInstallDiag = JSONObject()
+      .put("outcome", outcome)
+      .put("reason", reason)
+      .put("sdk", Build.VERSION.SDK_INT)
+      .toString()
+    return outcome
   }
 
   @Suppress("DEPRECATION")
   private fun packageSigners(info: PackageInfo): Set<String> {
     val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      info.signingInfo?.apkContentsSigners
+      val signingInfo = info.signingInfo
+      val modern = if (signingInfo != null) {
+        signingInfo.apkContentsSigners?.takeIf { it.isNotEmpty() }
+          ?: signingInfo.signingCertificateHistory?.takeIf { it.isNotEmpty() }
+      } else {
+        null
+      }
+      modern ?: info.signatures
     } else {
       info.signatures
     }
@@ -864,24 +934,36 @@ class MainActivity : TauriActivity() {
   }
 
   @Suppress("DEPRECATION")
-  private fun updatePackageStatus(file: File): String? {
-    if (!file.exists()) return "missing"
+  private fun updatePackageStatus(file: File): Pair<String, String>? {
+    if (!file.exists()) return "missing" to "file_missing"
     if (packageName != "com.hghubx.app" || !file.isFile || file.canonicalFile != file ||
-        file.length() !in 4L..(512L * 1024L * 1024L)) return "invalid_package"
+        file.length() !in 4L..(512L * 1024L * 1024L)) return "invalid_package" to "file_invalid"
+    // Android 9-10 (API 28-29) AOSP getPackageArchiveInfo() only collects certificates when
+    // GET_SIGNATURES is set, leaving signingInfo null if only GET_SIGNING_CERTIFICATES is passed.
     val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      PackageManager.GET_SIGNING_CERTIFICATES
+      PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
     } else {
       PackageManager.GET_SIGNATURES
     }
-    val archive = packageManager.getPackageArchiveInfo(file.path, flags) ?: return "invalid_package"
-    if (archive.packageName != packageName) return "invalid_package"
+    var archive = packageManager.getPackageArchiveInfo(file.path, flags)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+        (archive == null || packageSigners(archive).isEmpty())) {
+      val legacyArchive = packageManager.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNATURES)
+      if (legacyArchive != null && (archive == null || packageSigners(legacyArchive).isNotEmpty())) {
+        archive = legacyArchive
+      }
+    }
+    if (archive == null) return "invalid_package" to "archive_null"
+    if (archive.packageName != packageName) return "invalid_package" to "pkg_mismatch"
     val installed = packageManager.getPackageInfo(packageName, flags)
     val archiveVersion = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archive.longVersionCode else archive.versionCode.toLong()
     val installedVersion = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) installed.longVersionCode else installed.versionCode.toLong()
+    if (archiveVersion <= installedVersion) return "invalid_package" to "version_not_newer"
     val signers = packageSigners(installed)
-    if (archiveVersion <= installedVersion || signers.isEmpty() || packageSigners(archive) != signers) {
-      return "invalid_package"
-    }
+    if (signers.isEmpty()) return "invalid_package" to "installed_signers_empty"
+    val archiveSigners = packageSigners(archive)
+    if (archiveSigners.isEmpty()) return "invalid_package" to "archive_signers_empty"
+    if (archiveSigners != signers) return "invalid_package" to "signer_mismatch"
     return null
   }
 
@@ -903,36 +985,61 @@ class MainActivity : TauriActivity() {
   // Only a system installation UI receives a read grant for the private cached APK.
   @Suppress("DEPRECATION")
   private fun installUpdateOnUiThread(allowPermissionRequest: Boolean, deadline: Long): String {
-    if (isFinishing || isDestroyed || SystemClock.elapsedRealtime() >= deadline) return "failed"
+    if (isFinishing || isDestroyed) return recordUpdateInstall("failed", "activity_unavailable")
+    if (SystemClock.elapsedRealtime() >= deadline) return recordUpdateInstall("failed", "deadline_before_check")
     return try {
-      val file = cachedUpdateFile() ?: return "missing"
-      updatePackageStatus(file)?.let { return it }
-      if (SystemClock.elapsedRealtime() >= deadline) return "failed"
+      val file = cachedUpdateFile() ?: return recordUpdateInstall("missing", "cache_empty")
+      updatePackageStatus(file)?.let { (outcome, reason) -> return recordUpdateInstall(outcome, reason) }
+      if (SystemClock.elapsedRealtime() >= deadline) return recordUpdateInstall("failed", "deadline_after_verify")
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-        if (!allowPermissionRequest) return "failed"
+        if (!allowPermissionRequest) return recordUpdateInstall("failed", "permission_denied")
         if (!pendingUpdateInstall) {
           startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
           pendingUpdateInstall = true
         }
-        return "permission_requested"
+        return recordUpdateInstall("permission_requested", "permission_requested")
       }
       val uri = FileProvider.getUriForFile(this, "$packageName.hghubx_updates", file)
-      val intent = Intent(Intent.ACTION_VIEW).apply {
+      val probeIntent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, "application/vnd.android.package-archive")
         clipData = ClipData.newRawUri(file.name, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
       }
-      val systemInstaller = packageManager.queryIntentActivities(
-        intent, PackageManager.MATCH_DEFAULT_ONLY or PackageManager.MATCH_SYSTEM_ONLY
-      ).firstOrNull { it.activityInfo?.exported == true }?.activityInfo ?: return "failed"
-      try {
-        grantUriPermission(systemInstaller.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      } catch (_: SecurityException) {}
-      intent.setClassName(systemInstaller.packageName, systemInstaller.name)
-      startActivity(intent)
-      "launched"
-    } catch (_: Exception) {
-      "failed"
+      val systemInstallers = packageManager.queryIntentActivities(
+        probeIntent, PackageManager.MATCH_DEFAULT_ONLY or PackageManager.MATCH_SYSTEM_ONLY
+      ).mapNotNull { it.activityInfo }.filter { info ->
+        val perm = info.permission
+        info.exported && (
+          perm.isNullOrEmpty() ||
+            ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        )
+      }
+      if (systemInstallers.isEmpty()) {
+        return recordUpdateInstall("failed", "no_system_installer")
+      }
+      var lastStartError: String? = null
+      for (installer in systemInstallers) {
+        val launchIntent = Intent(probeIntent).apply {
+          setClassName(installer.packageName, installer.name)
+        }
+        try {
+          grantUriPermission(installer.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {}
+        try {
+          startActivity(launchIntent)
+          return recordUpdateInstall("launched", "ok")
+        } catch (err: Exception) {
+          lastStartError = err.javaClass.simpleName
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+              revokeUriPermission(installer.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Throwable) {}
+          }
+        }
+      }
+      recordUpdateInstall("failed", "start_" + (lastStartError ?: "unknown"))
+    } catch (err: Exception) {
+      recordUpdateInstall("failed", "exception_" + err.javaClass.simpleName)
     }
   }
 
@@ -945,11 +1052,14 @@ class MainActivity : TauriActivity() {
       return try {
         runOnUiThread(task)
         task.get(6000L, TimeUnit.MILLISECONDS)
-      } catch (_: Exception) {
+      } catch (err: Exception) {
         task.cancel(false)
-        "failed"
+        recordUpdateInstall("failed", "bridge_" + err.javaClass.simpleName)
       }
     }
+
+    @JavascriptInterface
+    fun lastUpdateInstallDiag(): String = lastUpdateInstallDiag
 
     @JavascriptInterface
     fun moveToBackground(): Boolean {
@@ -1120,8 +1230,12 @@ class MainActivity : TauriActivity() {
         ++bgResumeToken
         val inPip = inNativePip || (::pipHelper.isInitialized && pipHelper.isInPipMode(this@MainActivity))
         if (!backgroundPlayActive && !inPip && !webViewKeptResumedForPip &&
+            !webViewKeptResumedForBrowserFetch &&
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-          try { currentWebView()?.onPause() } catch (_: Throwable) {}
+          suspendMainWebView(
+            currentWebView(),
+            pauseTimers = !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
+          )
         }
       }
     }
@@ -1138,9 +1252,12 @@ class MainActivity : TauriActivity() {
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
           val wv = currentWebView()
           if (backgroundPlayActive) {
-            try { wv?.onResume() } catch (_: Throwable) {}
-          } else if (!inPip && !webViewKeptResumedForPip) {
-            try { wv?.onPause() } catch (_: Throwable) {}
+            wakeMainWebView(wv)
+          } else if (!inPip && !webViewKeptResumedForPip && !webViewKeptResumedForBrowserFetch) {
+            suspendMainWebView(
+              wv,
+              pauseTimers = !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
+            )
           }
         }
       }
@@ -1250,6 +1367,17 @@ class MainActivity : TauriActivity() {
       if (isFinishing || isDestroyed) return "[]"
       return LanNetworkBridge.getLanInterfacesJson(this@MainActivity)
     }
+
+    @JavascriptInterface
+    fun takeDeepLink(): String? {
+      if (isFinishing || isDestroyed) return null
+      return synchronized(deepLinkLock) {
+        val link = pendingDeepLink ?: return@synchronized null
+        pendingDeepLink = null
+        ++deepLinkGen
+        link
+      }
+    }
   }
 
   private fun attachWebViewBridges(webView: WebView) {
@@ -1266,13 +1394,27 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      try {
+        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+      } catch (_: Throwable) {}
+    }
+    cancelInsetsRetries(hookedWebView)
     backWebView = webView
+    webViewTimersPaused = false
+    try { webView.resumeTimers() } catch (_: Throwable) {}
     lastPushedInsetsScript = ""
     lastPushedInsetsWebView = null
     insetsRetriesScheduledFor = null
+    insetsAppliedFor = null
+    lastLayoutImeBottom = -1
+    lastLayoutWebViewHeight = -1
     attachWebViewBridges(webView)
     if (SourceFileImports.hasPending()) {
       dispatchSourceFileEvent()
+    }
+    if (pendingDeepLink != null) {
+      deliverDeepLinkToWebView(webView)
     }
   }
 
@@ -1287,48 +1429,71 @@ class MainActivity : TauriActivity() {
   }
 
   private fun extractDeepLink(intent: Intent?): String? {
-    val forwarded = intent?.getStringExtra(EXTRA_FORWARDED_DEEP_LINK)?.trim()
+    if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return null
+    val forwarded = intent.getStringExtra(EXTRA_FORWARDED_DEEP_LINK)?.trim()
     if (!forwarded.isNullOrEmpty()) {
-      intent?.removeExtra(EXTRA_FORWARDED_DEEP_LINK)
+      intent.removeExtra(EXTRA_FORWARDED_DEEP_LINK)
       if (forwarded.startsWith("hghubx://", ignoreCase = true)) return forwarded
     }
-    val raw = intent?.dataString?.trim() ?: return null
+    val raw = intent.dataString?.trim() ?: return null
     return raw.takeIf { it.startsWith("hghubx://", ignoreCase = true) }
   }
 
   private fun captureDeepLink(intent: Intent?) {
     val raw = extractDeepLink(intent) ?: return
-    ++deepLinkGen
-    pendingDeepLink = raw
+    synchronized(deepLinkLock) {
+      ++deepLinkGen
+      pendingDeepLink = raw
+    }
     findViewById<View>(android.R.id.content)?.let { deliverDeepLink(it) }
   }
 
+  private fun markDeepLinkHandled(gen: Long, link: String) {
+    synchronized(deepLinkLock) {
+      if (deepLinkGen == gen && pendingDeepLink == link) {
+        pendingDeepLink = null
+        ++deepLinkGen
+      }
+    }
+  }
+
   private fun deliverDeepLink(content: View) {
-    val link = pendingDeepLink ?: return
     val wv = currentWebView() ?: findWebView(content) ?: return
-    val gen = deepLinkGen
-    // Clear pendingDeepLink once handed to an attached WebView so subsequent layout/inset
-    // passes never re-trigger JS evaluation bursts.
-    pendingDeepLink = null
+    deliverDeepLinkToWebView(wv)
+  }
+
+  private fun deliverDeepLinkToWebView(wv: WebView) {
+    val payload = synchronized(deepLinkLock) {
+      val current = pendingDeepLink ?: return@synchronized null
+      // Deduplicate per (deepLinkGen, webView) while keeping pendingDeepLink intact so
+      // slow cold starts can still pull via AppBridge.takeDeepLink() without layout/inset
+      // passes re-triggering JS evaluation bursts.
+      if (deepLinkDeliveredGen == deepLinkGen && deepLinkDeliveredWebView === wv) return@synchronized null
+      deepLinkDeliveredGen = deepLinkGen
+      deepLinkDeliveredWebView = wv
+      current to deepLinkGen
+    } ?: return
+    val (link, gen) = payload
     val quoted = JSONObject.quote(link)
     val js = "(function(){if(window.__HG_DEEP_LINK_HANDLED__===" + quoted + ")return true;" +
       "window.__HG_DEEP_LINK__=" + quoted +
       ";window.dispatchEvent(new CustomEvent('hg:deep-link',{detail:" + quoted + "}));" +
       "return window.__HG_DEEP_LINK_HANDLED__===" + quoted + ";})();"
-    wv.evaluateJavascript(js) { handled ->
-      if (handled == "true" && deepLinkGen == gen) {
-        ++deepLinkGen
-      }
-    }
-    for (delay in longArrayOf(350L, 1200L)) {
-      wv.postDelayed({
-        if (deepLinkGen != gen || isFinishing || isDestroyed) return@postDelayed
+    val evaluate = Runnable {
+      if (isFinishing || isDestroyed) return@Runnable
+      val stillCurrent = synchronized(deepLinkLock) { deepLinkGen == gen && pendingDeepLink == link }
+      if (!stillCurrent) return@Runnable
+      try {
         wv.evaluateJavascript(js) { handled ->
-          if (handled == "true" && deepLinkGen == gen) {
-            ++deepLinkGen
+          if (handled == "true") {
+            markDeepLinkHandled(gen, link)
           }
         }
-      }, delay)
+      } catch (_: Throwable) {}
+    }
+    wv.post(evaluate)
+    for (delay in longArrayOf(350L, 1200L)) {
+      wv.postDelayed(evaluate, delay)
     }
   }
 
@@ -1375,10 +1540,31 @@ class MainActivity : TauriActivity() {
       Rect().also { webView.getWindowVisibleDisplayFrame(it) }.bottom
     }
     // Count only the part still covered if Android already resized the WebView.
-    val position = IntArray(2)
-    webView.getLocationOnScreen(position)
-    val overlap = (position[1] + webView.height - keyboardTop).coerceIn(0, webView.height)
+    webView.getLocationOnScreen(webViewScreenPos)
+    val overlap = (webViewScreenPos[1] + webView.height - keyboardTop).coerceIn(0, webView.height)
     return (overlap / webView.resources.displayMetrics.density.coerceAtLeast(1f)).roundToInt()
+  }
+
+  private fun cancelInsetsRetries(wv: WebView?) {
+    if (insetsRetryRunnables.isEmpty()) return
+    for (r in insetsRetryRunnables) {
+      wv?.removeCallbacks(r)
+      mainHandler.removeCallbacks(r)
+    }
+    insetsRetryRunnables.clear()
+  }
+
+  private val imeLayoutCheckRunnable = Runnable {
+    pendingImeLayoutCheck = false
+    if (isFinishing || isDestroyed) return@Runnable
+    val content = findViewById<View>(android.R.id.content) ?: return@Runnable
+    val wv = currentWebView() ?: findWebView(content)
+    val curH = wv?.height ?: -1
+    if ((insetsAppliedFor == null && insetsRetriesScheduledFor == null) ||
+        imeBottom != lastLayoutImeBottom ||
+        curH != lastLayoutWebViewHeight) {
+      pushInsets(content)
+    }
   }
 
   private fun pushDynamicColor(content: View) {
@@ -1389,27 +1575,38 @@ class MainActivity : TauriActivity() {
   private fun pushInsets(content: View, force: Boolean = false) {
     if (barsStyle.isEmpty()) return
     val wv = currentWebView() ?: findWebView(content) ?: return
+    lastLayoutImeBottom = imeBottom
+    lastLayoutWebViewHeight = wv.height
+    attachWebViewBridges(wv)
     val keyboard = keyboardOverlap(wv)
-    val keyboardStyle = if (keyboard > 0) "s.setProperty('--native-ime-overlap','\${keyboard}px');"
-      else "s.removeProperty('--native-ime-overlap');"
-    val script = "(function(){var s=document.documentElement&&document.documentElement.style;if(!s)return;" +
-      barsStyle + keyboardStyle + "})();"
+    val keyboardStyle = if (keyboard > 0) "p('--native-ime-overlap','\${keyboard}px');"
+      else "if(s.getPropertyValue('--native-ime-overlap'))s.removeProperty('--native-ime-overlap');"
+    val script = "(function(){var s=document.documentElement&&document.documentElement.style;if(!s)return 0;" +
+      "function p(k,v){if(s.getPropertyValue(k)!==v)s.setProperty(k,v);}" +
+      barsStyle + keyboardStyle + "return document.getElementById('root')?1:0;})();"
     if (force || wv !== lastPushedInsetsWebView || script != lastPushedInsetsScript) {
       lastPushedInsetsWebView = wv
       lastPushedInsetsScript = script
-      wv.evaluateJavascript(script, null)
+      wv.evaluateJavascript(script) { result ->
+        if (result == "1" && hookedWebView === wv) {
+          insetsAppliedFor = wv
+          cancelInsetsRetries(wv)
+        }
+      }
     }
     if (pendingDeepLink != null) {
       deliverDeepLink(content)
     }
-    attachWebViewBridges(wv)
-    if (insetsRetriesScheduledFor !== wv) {
+    if (insetsRetriesScheduledFor !== wv && insetsAppliedFor !== wv) {
+      cancelInsetsRetries(insetsRetriesScheduledFor)
       insetsRetriesScheduledFor = wv
       for (delay in longArrayOf(150L, 600L, 1500L)) {
-        wv.postDelayed({
-          if (isFinishing || isDestroyed || hookedWebView !== wv) return@postDelayed
+        val retry = Runnable {
+          if (isFinishing || isDestroyed || hookedWebView !== wv || insetsAppliedFor === wv) return@Runnable
           pushInsets(content, force = true)
-        }, delay)
+        }
+        insetsRetryRunnables.add(retry)
+        wv.postDelayed(retry, delay)
       }
     }
   }
@@ -1448,7 +1645,7 @@ class MainActivity : TauriActivity() {
       pipNotifiedActive = true
       pipExitedAwaitingResume = false
       webViewKeptResumedForPip = true
-      try { currentWebView()?.onResume() } catch (_: Throwable) {}
+      wakeMainWebView(currentWebView())
       dispatchPipEvent(active = true, dismissed = false)
     } else if (pipNotifiedActive) {
       pipNotifiedActive = false
@@ -1458,15 +1655,35 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  override fun onStart() {
+    super.onStart()
+    if (isDuplicateInstance) return
+    val wv = currentWebView()
+    if (webViewTimersPaused && wv != null) {
+      webViewTimersPaused = false
+      try { wv.resumeTimers() } catch (_: Throwable) {}
+    }
+    if (::browserFetchClient.isInitialized && browserFetchClient.isInteractiveVisible() &&
+        !isFinishing && !isDestroyed) {
+      webViewKeptResumedForBrowserFetch = true
+      wakeMainWebView(wv)
+    }
+  }
+
   override fun onResume() {
     super.onResume()
     if (isDuplicateInstance) return
     ++bgResumeToken
+    if (webViewTimersPaused) {
+      webViewTimersPaused = false
+      try { currentWebView()?.resumeTimers() } catch (_: Throwable) {}
+    }
     if (::browserFetchClient.isInitialized) {
       browserFetchClient.onHostResumed()
     }
     findViewById<View>(android.R.id.content)?.let { pushDynamicColor(it) }
     webViewKeptResumedForPip = false
+    webViewKeptResumedForBrowserFetch = false
     pipExitedAwaitingResume = false
     if (inNativePip && ::pipHelper.isInitialized && !pipHelper.isInPipMode(this)) {
       inNativePip = false
@@ -1493,15 +1710,16 @@ class MainActivity : TauriActivity() {
     // WryActivity.onPause() calls mWebView.onPause(), which suspends WebView media playback.
     // Keep WebView resumed while in native PiP, while auto-PiP is armed for a gesture/home
     // transition (so <video> does not pause and flip setAutoEnterEnabled(false) mid-swipe;
-    // onStop() pauses WebView if the activity leaves without entering PiP), or when opt-in
-    // background playback is active.
+    // onStop() pauses WebView if the activity leaves without entering PiP), while the translucent
+    // browser verification modal is visible above MainActivity, or when opt-in background
+    // playback is active.
     val inPip = inNativePip || (::pipHelper.isInitialized && pipHelper.isInPipMode(this))
     val keepForAutoPip = !inPip && ::pipHelper.isInitialized && pipHelper.shouldAutoEnterPip()
     val keepForBrowserFetch = ::browserFetchClient.isInitialized && browserFetchClient.isInteractiveVisible()
     if ((inPip || keepForAutoPip || backgroundPlayActive || keepForBrowserFetch) && !isFinishing && !isDestroyed) {
       if (inPip || keepForAutoPip) webViewKeptResumedForPip = true
-      val wv = currentWebView()
-      try { wv?.onResume() } catch (_: Throwable) {}
+      if (keepForBrowserFetch) webViewKeptResumedForBrowserFetch = true
+      wakeMainWebView(currentWebView())
       if (!inPip && !keepForAutoPip && !keepForBrowserFetch && backgroundPlayActive) {
         scheduleBackgroundResume()
       }
@@ -1522,24 +1740,31 @@ class MainActivity : TauriActivity() {
       }
     }
     DynamicColorBridge.invalidateCache()
+    if (::browserFetchClient.isInitialized) {
+      browserFetchClient.pauseIdleSessions()
+    }
+    webViewKeptResumedForBrowserFetch = false
+    var awaitingPipDismiss = false
     if (inNativePip || pipNotifiedActive || pipExitedAwaitingResume) {
       inNativePip = false
       pipNotifiedActive = false
       pipExitedAwaitingResume = false
       if (backgroundPlayActive) {
         webViewKeptResumedForPip = false
+      } else {
+        awaitingPipDismiss = true
       }
       dispatchPipEvent(active = false, dismissed = true)
     } else if (webViewKeptResumedForPip) {
       webViewKeptResumedForPip = false
-      if (!backgroundPlayActive) {
-        val wv = currentWebView()
-        try { wv?.onPause() } catch (_: Throwable) {}
-      }
+    }
+    if (!awaitingPipDismiss && !backgroundPlayActive && !inNativePip && !webViewKeptResumedForPip &&
+        !isFinishing && !isDestroyed) {
+      suspendMainWebView(currentWebView(), pauseTimers = true)
     }
     super.onStop()
     if (backgroundPlayActive && !inNativePip && !isFinishing && !isDestroyed) {
-      try { currentWebView()?.onResume() } catch (_: Throwable) {}
+      wakeMainWebView(currentWebView())
       scheduleBackgroundResume()
     }
   }
@@ -1556,12 +1781,22 @@ class MainActivity : TauriActivity() {
     }
     ++orientationToken
     ++bgResumeToken
-    ++deepLinkGen
+    synchronized(deepLinkLock) {
+      ++deepLinkGen
+      pendingDeepLink = null
+      deepLinkDeliveredWebView = null
+    }
     portraitWaitPending = false
     stopPortraitWaiter()
     DynamicColorBridge.clearWebViewCache(backWebView)
+    cancelInsetsRetries(hookedWebView)
+    findViewById<View>(android.R.id.content)?.removeCallbacks(imeLayoutCheckRunnable)
+    pendingImeLayoutCheck = false
+    lastLayoutImeBottom = -1
+    lastLayoutWebViewHeight = -1
     hookedWebView = null
     insetsRetriesScheduledFor = null
+    insetsAppliedFor = null
     lastPushedInsetsScript = ""
     lastPushedInsetsWebView = null
     backgroundPlayActive = false
@@ -1569,6 +1804,8 @@ class MainActivity : TauriActivity() {
     pipNotifiedActive = false
     pipExitedAwaitingResume = false
     webViewKeptResumedForPip = false
+    webViewKeptResumedForBrowserFetch = false
+    webViewTimersPaused = false
     if (::pipHelper.isInitialized) {
       pipHelper.release(this)
     }
@@ -1639,9 +1876,13 @@ class MainActivity : TauriActivity() {
       webViewProvider = { currentWebView() },
       allowInteractive = true,
       onInteractiveHidden = {
+        webViewKeptResumedForBrowserFetch = false
         if (!isFinishing && !isDestroyed && !backgroundPlayActive && !inNativePip &&
             !webViewKeptResumedForPip && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-          try { currentWebView()?.onPause() } catch (_: Throwable) {}
+          suspendMainWebView(
+            currentWebView(),
+            pauseTimers = !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
+          )
         }
       },
     )
@@ -1664,15 +1905,23 @@ class MainActivity : TauriActivity() {
       val left = (bars.left / density).roundToInt()
       imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
       barsStyle =
-        "s.setProperty('--native-sat','\${top}px');" +
-          "s.setProperty('--native-sar','\${right}px');" +
-          "s.setProperty('--native-sab','\${bottom}px');" +
-          "s.setProperty('--native-sal','\${left}px');"
+        "p('--native-sat','\${top}px');" +
+          "p('--native-sar','\${right}px');" +
+          "p('--native-sab','\${bottom}px');" +
+          "p('--native-sal','\${left}px');"
       pushInsets(content)
       insets
     }
     content.viewTreeObserver.addOnGlobalLayoutListener {
-      if (insetsRetriesScheduledFor == null || imeBottom > 0) pushInsets(content)
+      val wv = currentWebView()
+      val curH = wv?.height ?: -1
+      if ((insetsAppliedFor == null && insetsRetriesScheduledFor == null) ||
+          (imeBottom > 0 && (imeBottom != lastLayoutImeBottom || curH != lastLayoutWebViewHeight))) {
+        if (!pendingImeLayoutCheck) {
+          pendingImeLayoutCheck = true
+          content.postOnAnimation(imeLayoutCheckRunnable)
+        }
+      }
     }
     ViewCompat.requestApplyInsets(content)
   }
@@ -1770,6 +2019,10 @@ class MainActivity : TauriActivity() {
     "5e400ef489248a82c39fe34a8e8f09ea5ba979672c323577edf3bd5434084257",
     "fafdefdd0deab111d9ca7cb29fe66ca23d8fdf4f4a08852527cd9bc5cb7080f4",
     "17f3504aff3af3889fdb524f7f59d0952b5a4930c1c294bdbf5c0321ce37dced",
+    "1fac13f6ff47fb0b0d49edb704af736527aad12f8320a45daa07fc7ee6ca640b",
+    "7df5c0f008a4302b89251a3f07e15f538a57510cf8f591dea782a0520f697e79",
+    "11f920df3c0474e9bd18be82512638d99979064d632524988850d600e46f11fb",
+    "bf1efa1bb08c4b8496e364b781140cb921facb43f055ea49535e22732395f5cc",
   ]);
   if (![templateActivity, patchedActivity].some((expected) => normalize(expected) === normalized) &&
       !previousPatchedHashes.has(createHash("sha256").update(normalized).digest("hex"))) {
@@ -1887,8 +2140,52 @@ if (existsSync(gradlePath)) {
       gradleNext = gradleNext.slice(0, closeIdx) + packagingBlock + gradleNext.slice(closeIdx);
     }
   }
+  if (!gradleNext.includes("// hghubx-wry-webview-client-thread-safety")) {
+    const wryThreadSafetyBlock = `
+// hghubx-wry-webview-client-thread-safety
+// wry 0.57.x generates RustWebViewClient with an unsynchronized mutableMapOf() written from
+// Chromium's multi-threaded IO pool inside shouldInterceptRequest; harden it before Kotlin compile.
+val hghubxJavaSrcDir = layout.projectDirectory.dir("src/main/java").asFile
+val patchWryWebViewClient = tasks.register("patchWryWebViewClient") {
+    mustRunAfter(tasks.matching { it.name.startsWith("rustBuild") })
+    doLast {
+        if (!hghubxJavaSrcDir.exists()) return@doLast
+        hghubxJavaSrcDir.walkTopDown()
+            .filter { it.isFile && it.name == "RustWebViewClient.kt" }
+            .forEach { target ->
+                val original = target.readText(Charsets.UTF_8)
+                var updated = original
+                updated = updated.replace(
+                    "private val interceptedState = mutableMapOf<String, Boolean>()",
+                    "private val interceptedState = java.util.concurrent.ConcurrentHashMap<String, Boolean>()"
+                )
+                updated = updated.replace(
+                    "    private var lastInterceptedUrl: Uri? = null",
+                    "    @Volatile private var lastInterceptedUrl: Uri? = null"
+                )
+                updated = updated.replace(
+                    "    private var pendingUrlRedirect: String? = null",
+                    "    @Volatile private var pendingUrlRedirect: String? = null"
+                )
+                updated = updated.replace(
+                    "            interceptedState[request.url.toString()] = response != null",
+                    "            if (request.isForMainFrame) { interceptedState[request.url.toString()] = response != null }"
+                )
+                if (updated != original) {
+                    target.writeText(updated, Charsets.UTF_8)
+                    println("[hghubx] Patched \${target.name} for thread-safe shouldInterceptRequest")
+                }
+            }
+    }
+}
+tasks.matching { it.name.startsWith("compile") && it.name.endsWith("Kotlin") }.configureEach {
+    dependsOn(patchWryWebViewClient)
+}
+`;
+    gradleNext = gradleNext.trimEnd() + "\n" + wryThreadSafetyBlock;
+  }
   if (gradleNext !== gradleRaw) {
     writeFileSync(gradlePath, gradleNext);
   }
-  console.log("[splash] Android 构建体积优化（R8 资源裁剪 / 语言筛选 / .so 压缩 / ProGuard keep）已写入 build.gradle.kts");
+  console.log("[splash] Android 构建体积优化与 Wry RustWebViewClient 并发安全补丁已写入 build.gradle.kts");
 }

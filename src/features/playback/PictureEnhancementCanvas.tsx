@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from "react";
+import { isMobile } from "../../shared/api/api";
 import type { EnhanceStrength } from "../../shared/model/store";
 import { isNativePipActive, subscribeNativePip } from "./nativePip";
 import "../../styles/super-resolution.css";
@@ -20,7 +21,8 @@ const RAW_SAMPLE_MS = 600;
 const SAMPLE_MS = 1400;
 const MIN_COVERAGE = 0.93;
 const WARM_UP_LIMIT_MS = 500;
-const PIXEL_BUDGET = 1920 * 1080;
+const SOURCE_PIXEL_BUDGET = 1920 * 1080;
+const OUTPUT_PIXEL_BUDGET = isMobile ? 1280 * 720 : 1920 * 1080;
 const STRENGTH: Record<EnhanceStrength, number> = { standard: 0.12, strong: 0.16, extreme: 0.20 };
 
 const FRAGMENT_PRECISION = `
@@ -34,17 +36,17 @@ const FRAGMENT = `
 VARYING vec2 uv;
 uniform sampler2D source;
 uniform vec2 texel;
-uniform float strength;
+uniform mediump float strength;
 
 void main() {
-  vec3 center = SAMPLE(source, uv).rgb;
-  vec3 left = SAMPLE(source, uv - vec2(texel.x, 0.0)).rgb;
-  vec3 right = SAMPLE(source, uv + vec2(texel.x, 0.0)).rgb;
-  vec3 top = SAMPLE(source, uv - vec2(0.0, texel.y)).rgb;
-  vec3 bottom = SAMPLE(source, uv + vec2(0.0, texel.y)).rgb;
-  float lo = min(center.g, min(min(left.g, right.g), min(top.g, bottom.g)));
-  float hi = max(center.g, max(max(left.g, right.g), max(top.g, bottom.g)));
-  float weight = -strength * sqrt(clamp(min(lo, 1.0 - hi) / max(hi, 0.001), 0.0, 1.0));
+  mediump vec3 center = SAMPLE(source, uv).rgb;
+  mediump vec3 left = SAMPLE(source, uv - vec2(texel.x, 0.0)).rgb;
+  mediump vec3 right = SAMPLE(source, uv + vec2(texel.x, 0.0)).rgb;
+  mediump vec3 top = SAMPLE(source, uv - vec2(0.0, texel.y)).rgb;
+  mediump vec3 bottom = SAMPLE(source, uv + vec2(0.0, texel.y)).rgb;
+  mediump float lo = min(center.g, min(min(left.g, right.g), min(top.g, bottom.g)));
+  mediump float hi = max(center.g, max(max(left.g, right.g), max(top.g, bottom.g)));
+  mediump float weight = -strength * sqrt(clamp(min(lo, 1.0 - hi) / max(hi, 0.001), 0.0, 1.0));
   COLOR = vec4(clamp((center + weight * (left + right + top + bottom)) / (1.0 + 4.0 * weight), 0.0, 1.0), 1.0);
 }`;
 
@@ -276,7 +278,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, acti
     measureLayout();
     const isZeroSized = () => zeroSized;
     const targetCanvasSize = (w: number, h: number) => {
-      const budgetScale = Math.sqrt(PIXEL_BUDGET / (w * h));
+      const budgetScale = Math.sqrt(OUTPUT_PIXEL_BUDGET / (w * h));
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       let displayPhysicalScale = 1.5;
       if (displayWidth > 0 && displayHeight > 0) {
@@ -413,7 +415,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, acti
         return;
       }
       try {
-        if (video.videoWidth * video.videoHeight > PIXEL_BUDGET) {
+        if (video.videoWidth * video.videoHeight > SOURCE_PIXEL_BUDGET) {
           bypass("resolution-budget");
           return;
         }
@@ -497,7 +499,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, acti
       if (!frameMs) return;
       const firstProbeFrame = !probeAt;
       if (firstProbeFrame) {
-        if (video.videoWidth * video.videoHeight > PIXEL_BUDGET) {
+        if (video.videoWidth * video.videoHeight > SOURCE_PIXEL_BUDGET) {
           bypass("resolution-budget");
           return;
         }
@@ -541,7 +543,7 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, acti
         probeMediaTime = frame.mediaTime;
         completed = late = 0;
       }
-      if (video.videoWidth * video.videoHeight > PIXEL_BUDGET) {
+      if (video.videoWidth * video.videoHeight > SOURCE_PIXEL_BUDGET) {
         bypass("resolution-budget");
         return;
       }
@@ -567,11 +569,13 @@ export default function PictureEnhancementCanvas({ videoRef, fit, strength, acti
       try { render(frame); } catch { bypass("graphics-error"); }
     };
     const computeWatchdogDelayMs = (forStallFollowup = false): number => {
-      if (forStallFollowup) return 50;
+      if (forStallFollowup) return 60;
       const rate = Math.max(0.25, video.playbackRate || 1);
       const effectiveFrameMs = frameMs || (1000 / 30 / rate);
       const limit = warming ? WARM_UP_LIMIT_MS : Math.max(90, 3 * effectiveFrameMs);
-      return Math.max(55, Math.min(Math.round(limit * 0.8), Math.max(70, Math.round(effectiveFrameMs * 1.05))));
+      const staleLimit = Math.max(180, 4 * effectiveFrameMs);
+      const elapsed = lastSubmissionTime > 0 ? Math.max(0, performance.now() - lastSubmissionTime) : 0;
+      return Math.min(250, Math.max(150, Math.round(limit), Math.round(staleLimit - elapsed)));
     };
     const armWatchdog = (forStallFollowup = false) => {
       if (timer) {

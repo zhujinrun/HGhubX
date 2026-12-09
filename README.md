@@ -15,9 +15,9 @@
 
 跨平台纯壳视频客户端，不内置任何视频源，按需接入第三方插件与站点订阅。
 
-`v3.6.2` · `TV v3.6.1` · `Rust + Tauri 2` · [`PolyForm Noncommercial 1.0.0`](LICENSE)
+`Rust + Tauri 2` · [`PolyForm Noncommercial 1.0.0`](LICENSE)
 
-[**前往 Releases 下载**](https://github.com/zxsos/HGhubX/releases) · [全平台安装包](#下载与安装) · [三步上手](#三步开始使用) · [使用须知](#使用须知与免责声明) · [插件与工程](#插件开发与工程入口) · [TG 反馈群](https://t.me/HGhubX)
+[**前往 Releases 下载**](https://github.com/zxsos/HGhubX/releases) · [全平台安装包](#下载与安装) · [使用须知](#使用须知与免责声明) · [插件与工程](#插件开发与工程入口)
 
 <br />
 
@@ -44,7 +44,7 @@ https://github.com/user-attachments/assets/26d91b0a-4b35-4c0f-bff6-7222ebc0e89e
 
 ## 下载与安装
 
-官方唯一发布渠道为 [GitHub Releases](https://github.com/zxsos/HGhubX/releases)，分为**标准版**（`v*`，当前 `v3.6.2`）与 **Android TV 独立版**（`tv-v*`，当前 `tv-v3.6.1`）。
+官方唯一发布渠道为 [GitHub Releases](https://github.com/zxsos/HGhubX/releases)，分为**标准版**（`v*`）与 **Android TV 独立版**（`tv-v*`）。
 
 | 平台 | 发布渠道 | 安装包与说明 |
 | --- | --- | --- |
@@ -56,15 +56,7 @@ https://github.com/user-attachments/assets/26d91b0a-4b35-4c0f-bff6-7222ebc0e89e
 | **iOS** | 标准版（`v*`） | `ios.ipa`（未签名，需自签；含 iPhone Duo 适配，不含平衡音量） |
 | **HarmonyOS** | 标准版（`v*`） | `ohos_arm64_unsigned.hap`（未签名，需自签） |
 
-同签名、同应用标识覆盖安装会保留本地视频源、收藏、观看记录、偏好与语言包。问题反馈请提交 [GitHub Issues](https://github.com/zxsos/HGhubX/issues)，安全漏洞见 [`SECURITY.md`](SECURITY.md)，也可加入 [TG 反馈群](https://t.me/HGhubX)。
-
-## 三步开始使用
-
-1. **试用离线示例源**：首次启动在「导入视频源」页点击「试用离线示例源」即可体验，之后可随时「移除示例源」。
-2. **导入源包或订阅**：在「导入视频源」页或「设置」→「视频源」导入 HGhubX v1 源包（`.json`/`.hgsrc`/`hghubx-src://`/HTTPS 链接），或兼容的 MoonTV/LunaTV/TVBox MacCMS v10 JSON 订阅（不运行 TVBox JAR，不抓取网页详情）。
-3. **同步到电视**：Android TV 支持局域网推源；同一局域网下，电视端打开「导入视频源」或「设置」→「手机同步」，手机端打开「设置」→「视频源」→「连接 TV」扫码即可双向同步视频源、收藏、图文、观看记录、屏蔽标签与线路偏好。
-
-订阅识别规则与局域网推源细节见 [站点订阅兼容](docs/source-plugins/README.md#站点订阅兼容)。
+同签名、同应用标识覆盖安装会保留本地视频源、收藏、观看记录、偏好与语言包。问题反馈请提交 [GitHub Issues](https://github.com/zxsos/HGhubX/issues)，安全漏洞见 [`SECURITY.md`](SECURITY.md)。
 
 ---
 
@@ -96,7 +88,7 @@ https://github.com/user-attachments/assets/26d91b0a-4b35-4c0f-bff6-7222ebc0e89e
 
 ### 视频源插件与多语言贡献
 
-- **HGhubX v1 视频源插件**：从 [视频源插件开发指南](docs/source-plugins/README.md) 起步，查阅 [插件方法参考](docs/source-plugins/methods.md)、[包格式与宿主接口](docs/source-plugins/host.md)、[源契约 RFC](docs/rfc/0001-source-contract.md)、[v1 类型声明](sdk/source-plugin/v1/index.d.ts) 与可复制的 [离线示例源](examples/sources/demo-offline/)。
+- **HGhubX v1 视频源插件**：从 [视频源插件开发指南](docs/source-plugins/README.md) 与 [开发流程与自检清单](docs/source-plugins/checklist.md) 起步，查阅 [插件方法参考](docs/source-plugins/methods.md)、[包格式与宿主接口](docs/source-plugins/host.md)、[源契约 RFC](docs/rfc/0001-source-contract.md)、[v1 类型声明](sdk/source-plugin/v1/index.d.ts) 与可复制的 [离线示例源](examples/sources/demo-offline/)。
 - **社区语言包翻译**：无需安装 Rust，按 [`i18n/README.md`](i18n/README.md)（[English](i18n/README.en.md)）使用本地预览工具或直接提交 PR 即可贡献新语言。
 
 ### 工程贡献与 Agent 入口

@@ -14,6 +14,7 @@ import { IBoltF, ICheck, IClose, IGlobe, IHeartF, IMinus, ISparkF, IStarF } from
 import { tr } from "../i18n";
 import { useAndroidMd3Enabled } from "../lib/dynamicColor";
 import {
+  getActiveCoverAspect,
   getActiveCoverAspectEpoch,
   getCachedCoverRatio,
   recordCoverDimensions,
@@ -109,7 +110,6 @@ export function ToastHost({ bottomOffset }: { bottomOffset?: number } = {}) {
      in landscape (#181). */
   const rotatedHost = fsHost ? null : (registeredRotatedHost ?? document.querySelector(".player-root.fs-landscape"));
   const host = fsHost || rotatedHost;
-  const disableBlur = platform === "android" || platform === "harmony" || platform === "ios" || platform === "linux";
   const resolvedBottomOffset = bottomOffset ?? (isMobile ? 96 : 24);
   const content = (
     <div role="status" aria-live="polite" aria-atomic="true"
@@ -124,7 +124,7 @@ export function ToastHost({ bottomOffset }: { bottomOffset?: number } = {}) {
         t.line ? (
           <div
             key={t.id}
-            className={`a-toast pointer-events-auto relative flex items-center gap-2.5 max-w-full ${disableBlur ? "bg-s2" : "bg-s4/80 backdrop-blur-2xl"} rounded-[16px] pl-2 pr-3 py-2 elev-3 ring-1 ring-white/10`}
+            className="a-toast pointer-events-auto relative flex items-center gap-2.5 max-w-full bg-s2 rounded-[16px] pl-2 pr-3 py-2 elev-3 ring-1 ring-white/10"
           >
             <span
               className={`grid place-items-center size-9 rounded-[12px] shrink-0 ${
@@ -159,7 +159,7 @@ export function ToastHost({ bottomOffset }: { bottomOffset?: number } = {}) {
             </div>
           </div>
         ) : (
-          <Surface key={t.id} className={`a-toast pointer-events-auto flex items-center gap-2.5 max-w-full ${disableBlur ? "bg-s2" : "bg-s4/95 backdrop-blur-md"} rounded-(--r-sm) pl-3.5 pr-4 py-2.5 elev-3`}>
+          <Surface key={t.id} className="a-toast pointer-events-auto flex items-center gap-2.5 max-w-full bg-s2 rounded-(--r-sm) pl-3.5 pr-4 py-2.5 elev-3">
             {t.icon === "ok" && <ICheck size={16} className="text-mint shrink-0" />}
             {t.icon === "heart" && <IHeartF size={16} className="text-neon shrink-0" />}
             {t.icon === "star" && <IStarF size={16} className="text-amber shrink-0" />}
@@ -210,6 +210,24 @@ function getShimmerObserver(): IntersectionObserver | null {
   return shimmerObserver;
 }
 
+export function observeShimmer(el: HTMLElement, fallbackVisible = false): () => void {
+  const observer = getShimmerObserver();
+  if (!observer) {
+    syncShimmerElement(el, fallbackVisible);
+    return () => {
+      el.removeAttribute("data-shimmer");
+    };
+  }
+  el.setAttribute("data-shimmer", "paused");
+  shimmerIntersecting.set(el, false);
+  observer.observe(el);
+  return () => {
+    shimmerIntersecting.delete(el);
+    observer.unobserve(el);
+    el.removeAttribute("data-shimmer");
+  };
+}
+
 export function Img({ src, fallbacks, alt = "", className = "", eager = false, fetchPriority, raw = false, loadingIndicator = false, adaptive = false, coverRole = "video", shimmer = true, onError }: {
   src: string; fallbacks?: readonly string[]; alt?: string; className?: string; eager?: boolean; fetchPriority?: "high" | "low" | "auto"; raw?: boolean; loadingIndicator?: boolean; adaptive?: boolean; coverRole?: CoverRole; shimmer?: boolean; onError?: () => void;
 }) {
@@ -221,12 +239,11 @@ export function Img({ src, fallbacks, alt = "", className = "", eager = false, f
 function ImageLoad({ urls, alt, className, eager, fetchPriority, raw, loadingIndicator, adaptive, coverRole, shimmer, onError }: {
   urls: string[]; alt: string; className: string; eager: boolean; fetchPriority?: "high" | "low" | "auto"; raw: boolean; loadingIndicator: boolean; adaptive: boolean; coverRole: CoverRole; shimmer: boolean; onError?: () => void;
 }) {
-  const frameAspect = useCoverAspect();
+  const frameAspect = useCoverAspect(adaptive);
   const [ok, setOk] = useState(false);
   const [err, setErr] = useState(false);
   const [index, setIndex] = useState(0);
   const [attempt, setAttempt] = useState(0);
-  const [ratioByUrl, setRatioByUrl] = useState<Record<string, number>>({});
   const sourceEpochRef = useRef(getActiveCoverAspectEpoch());
   const imgRef = useRef<HTMLImageElement>(null);
   const shimmerRef = useRef<HTMLDivElement>(null);
@@ -236,8 +253,16 @@ function ImageLoad({ urls, alt, className, eager, fetchPriority, raw, loadingInd
   /* 封面走本地解密代理，网络抖动会偶发失败：主地址失败时依次切换备选地址，无更多备选后按上限重试再落到占位。
      代理入口只读 `u`，多余查询参数会被忽略，用它做重试的缓存戳。 */
   const retryUrl = !url || raw || attempt === 0 ? url : `${url}${url.includes("?") ? "&" : "?"}r=${attempt}`;
-  const coverRatio = !err && Boolean(url) ? (ratioByUrl[url] ?? getCachedCoverRatio(url)) : undefined;
+  const ratioRef = useRef<{ url: string; ratio: number | undefined }>({
+    url,
+    ratio: adaptive && url ? getCachedCoverRatio(url) : undefined,
+  });
+  if (ratioRef.current.url !== url) {
+    ratioRef.current = { url, ratio: adaptive && url ? getCachedCoverRatio(url) : undefined };
+  }
+  const coverRatio = adaptive && !err && Boolean(url) ? (ratioRef.current.ratio ?? getCachedCoverRatio(url)) : undefined;
   const useContain = adaptive && coverRatio !== undefined && shouldContainCoverForAspect(coverRatio, frameAspect);
+  const [, setContainState] = useState(useContain);
   const wantShimmer = shimmer && Boolean(url) && !ok && !err;
   const syncLoaded = (img: HTMLImageElement) => {
     if (adaptive && url && img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -247,7 +272,9 @@ function ImageLoad({ urls, alt, className, eager, fetchPriority, raw, loadingInd
         sourceEpoch: sourceEpochRef.current,
       });
       const ratio = img.naturalWidth / img.naturalHeight;
-      setRatioByUrl((prev) => (prev[url] === ratio ? prev : { ...prev, [url]: ratio }));
+      ratioRef.current = { url, ratio };
+      const nextContain = shouldContainCoverForAspect(ratio, getActiveCoverAspect());
+      setContainState((prev) => (prev === nextContain ? prev : nextContain));
     }
     setOk(true);
     setErr(false);
@@ -260,19 +287,7 @@ function ImageLoad({ urls, alt, className, eager, fetchPriority, raw, loadingInd
     if (!wantShimmer) return;
     const el = shimmerRef.current;
     if (!el) return;
-    const observer = getShimmerObserver();
-    if (!observer) {
-      syncShimmerElement(el, eager);
-      return;
-    }
-    el.setAttribute("data-shimmer", "paused");
-    shimmerIntersecting.set(el, false);
-    observer.observe(el);
-    return () => {
-      shimmerIntersecting.delete(el);
-      observer.unobserve(el);
-      el.removeAttribute("data-shimmer");
-    };
+    return observeShimmer(el, eager);
   }, [wantShimmer, eager]);
   const handleError = () => {
     if (!isLast) { setIndex(index + 1); setAttempt(0); return; }
@@ -381,8 +396,14 @@ export function ConfirmDialog({
 
 /* ——— 3:4 海报网格与横排骨架屏（匹配 MediaCard 尺寸，避免 CLS） ——— */
 function PosterCardSkeleton() {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    return observeShimmer(el, true);
+  }, []);
   return (
-    <div className="ios-poster-skeleton" aria-hidden="true">
+    <div ref={ref} className="ios-poster-skeleton" aria-hidden="true">
       <div className="ios-poster-skeleton-art shimmer" />
       <div className="ios-poster-skeleton-line shimmer" />
       <div className="ios-poster-skeleton-line is-sub shimmer" />

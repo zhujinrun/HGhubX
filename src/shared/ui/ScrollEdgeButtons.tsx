@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type FocusEvent, type PointerEvent, type RefObject } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, type FocusEvent, type PointerEvent, type RefObject } from "react";
 import { tr } from "../i18n";
 import { triggerHaptic } from "../lib/haptics";
+import { PageCoveredContext } from "../model/pageVisibility";
 import { IToBottom, IToTop } from "./icons";
 import { Button } from "./ios/controls";
 import "../../styles/scroll-edge-buttons.css";
@@ -31,18 +32,22 @@ const EMPTY_METRICS: EdgeMetrics = {
   canBottom: false,
 };
 
-function measureEdges(el: HTMLElement): EdgeMetrics {
+function measureEdges(el: HTMLElement): { metrics: EdgeMetrics; maxScroll: number; minOverflow: number } {
   const clientHeight = el.clientHeight;
   const maxScroll = Math.max(0, el.scrollHeight - clientHeight);
   const minOverflow = Math.max(MIN_OVERFLOW_PX, clientHeight * MIN_OVERFLOW_RATIO);
   if (clientHeight <= 0 || maxScroll <= minOverflow) {
-    return EMPTY_METRICS;
+    return { metrics: EMPTY_METRICS, maxScroll, minOverflow };
   }
   const top = Math.max(0, el.scrollTop);
   return {
-    scrollable: true,
-    canTop: top > EDGE_THRESHOLD_PX,
-    canBottom: maxScroll - top > EDGE_THRESHOLD_PX,
+    metrics: {
+      scrollable: true,
+      canTop: top > EDGE_THRESHOLD_PX,
+      canBottom: maxScroll - top > EDGE_THRESHOLD_PX,
+    },
+    maxScroll,
+    minOverflow,
   };
 }
 
@@ -66,6 +71,8 @@ function safeMatches(el: Element | null | undefined, selector: string): boolean 
 }
 
 export function ScrollEdgeButtons({ target, active = true, inset = "page" }: ScrollEdgeButtonsProps) {
+  const covered = useContext(PageCoveredContext);
+  const effectiveActive = active && !covered;
   const [metrics, setMetrics] = useState<EdgeMetrics>(EMPTY_METRICS);
   const [revealed, setRevealed] = useState(false);
   const [engaged, setEngaged] = useState(false);
@@ -77,8 +84,8 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
   const focusedRef = useRef(false);
   const engagedRef = useRef(false);
   const lastScrollTopRef = useRef(0);
-  const activeRef = useRef(active);
-  activeRef.current = active;
+  const activeRef = useRef(effectiveActive);
+  activeRef.current = effectiveActive;
   const dirtyRef = useRef(true);
   const boundRef = useRef<{
     el: HTMLElement;
@@ -135,7 +142,7 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
   useEffect(() => disposeBound, [disposeBound]);
 
   useEffect(() => {
-    if (!active) {
+    if (!effectiveActive) {
       boundRef.current?.cancelRafs();
       clearHideTimer();
       hoveredRef.current = false;
@@ -162,6 +169,10 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
     dirtyRef.current = true;
     let measureRafId: number | null = null;
     let scrollRafId: number | null = null;
+    let childDebounceTimer: number | null = null;
+    let lastMetrics: EdgeMetrics = EMPTY_METRICS;
+    let lastMaxScroll = 0;
+    let lastMinOverflow = MIN_OVERFLOW_PX;
 
     const cancelRafs = () => {
       if (measureRafId !== null) {
@@ -172,6 +183,10 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
         window.cancelAnimationFrame(scrollRafId);
         scrollRafId = null;
       }
+      if (childDebounceTimer !== null) {
+        window.clearTimeout(childDebounceTimer);
+        childDebounceTimer = null;
+      }
     };
 
     const updateMetrics = () => {
@@ -179,7 +194,10 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
         dirtyRef.current = true;
         return EMPTY_METRICS;
       }
-      const next = measureEdges(el);
+      const { metrics: next, maxScroll, minOverflow } = measureEdges(el);
+      lastMetrics = next;
+      lastMaxScroll = maxScroll;
+      lastMinOverflow = minOverflow;
       lastScrollTopRef.current = el.scrollTop;
       dirtyRef.current = el.clientHeight <= 0;
       setMetrics((prev) => (sameMetrics(prev, next) ? prev : next));
@@ -203,6 +221,14 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
       scrollRafId = window.requestAnimationFrame(() => {
         scrollRafId = null;
         if (!activeRef.current) return;
+        if (measureRafId !== null) {
+          window.cancelAnimationFrame(measureRafId);
+          measureRafId = null;
+        }
+        if (childDebounceTimer !== null) {
+          window.clearTimeout(childDebounceTimer);
+          childDebounceTimer = null;
+        }
         const top = el.scrollTop;
         const moved = Math.abs(top - lastScrollTopRef.current) >= 1;
         lastScrollTopRef.current = top;
@@ -222,6 +248,7 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
 
     let resizeObserver: ResizeObserver | null = null;
     const observedChildren = new Set<Element>();
+    const childHeights = new WeakMap<Element, number>();
     const syncObservedChildren = () => {
       if (!resizeObserver) return;
       const current = new Set<Element>(Array.from(el.children));
@@ -229,6 +256,7 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
         if (!current.has(child)) {
           resizeObserver.unobserve(child);
           observedChildren.delete(child);
+          childHeights.delete(child);
         }
       }
       for (const child of current) {
@@ -239,9 +267,48 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
       }
     };
     if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(() => {
-        dirtyRef.current = true;
-        scheduleMeasure();
+      resizeObserver = new ResizeObserver((entries) => {
+        if (!activeRef.current) {
+          dirtyRef.current = true;
+          return;
+        }
+        let elResized = false;
+        let childSignificant = false;
+        let childAnyChanged = false;
+        for (const entry of entries) {
+          if (entry.target === el) {
+            elResized = true;
+            break;
+          }
+          const nextH = entry.contentRect.height;
+          const prevH = childHeights.get(entry.target);
+          childHeights.set(entry.target, nextH);
+          if (prevH === undefined) {
+            childAnyChanged = true;
+            if (!lastMetrics.scrollable) childSignificant = true;
+            continue;
+          }
+          const delta = Math.abs(nextH - prevH);
+          if (delta < 1) continue;
+          childAnyChanged = true;
+          if (!lastMetrics.scrollable || lastMaxScroll <= lastMinOverflow + 320 || delta >= 120) {
+            childSignificant = true;
+          }
+        }
+        if (elResized || childSignificant) {
+          if (childDebounceTimer !== null) {
+            window.clearTimeout(childDebounceTimer);
+            childDebounceTimer = null;
+          }
+          dirtyRef.current = true;
+          if (scrollRafId === null) scheduleMeasure();
+        } else if (childAnyChanged && scrollRafId === null && childDebounceTimer === null) {
+          childDebounceTimer = window.setTimeout(() => {
+            childDebounceTimer = null;
+            dirtyRef.current = true;
+            if (scrollRafId === null) scheduleMeasure();
+          }, 160);
+        }
       });
       resizeObserver.observe(el);
       syncObservedChildren();
@@ -271,11 +338,11 @@ export function ScrollEdgeButtons({ target, active = true, inset = "page" }: Scr
       },
     };
     scheduleMeasure();
-  }, [active, target, armHideTimer, clearHideTimer, disposeBound]);
+  }, [effectiveActive, target, armHideTimer, clearHideTimer, disposeBound]);
 
   const showTop = metrics.scrollable && metrics.canTop;
   const showBottom = metrics.scrollable && metrics.canBottom;
-  const visible = active && revealed && (showTop || showBottom);
+  const visible = effectiveActive && revealed && (showTop || showBottom);
 
   useEffect(() => {
     let changed = false;

@@ -1,6 +1,6 @@
 # 源包与宿主接口 v1
 
-这是 [视频源插件开发指南](README.md) 的包和宿主参考。业务方法见[插件方法参考](methods.md)。实际边界由
+这是 [视频源插件开发指南](README.md) 的包和宿主参考。开发步骤与自检见[开发流程与自检清单](checklist.md)，业务方法见[插件方法参考](methods.md)。实际边界由
 [包校验](../../src-tauri/src/source/manifest.rs)、[签名](../../src-tauri/src/source/verify.rs)及
 [QuickJS 宿主](../../src-tauri/src/source/runtime.rs)决定。
 
@@ -14,7 +14,7 @@
 | `manifest.version`、`manifest.apiVersion` | **必须**符合三段语义化版本 `major.minor.patch`（如 `1.0.0`，不可带 `v` 前缀或仅两段，最多 32 字节且不含 `..`/`/`/`\`；允许 `-prerelease` 后缀，但自动更新比较只看前三段数字）；API 版本用字符串 `"1"` |
 | `manifest.runtime` | `kind: "quickjs"`；开发目录可用相对入口，成品 `entry: "inline"` |
 | `manifest.capabilities` | 用布尔值声明支持的模块和播放格式（`playback.subtitles` 为保留字段，当前暂未启用）；声明与方法的关系见[方法参考](methods.md) |
-| `manifest.catalog` | 可选 `shortcuts`（最多 8 项）、`channels`（最多 24 项）；每项 `id`、`label` 非空且最多 64 字符、不含尖括号；`icon` 最多 24 字符；`sorts` 最多 16 项；频道可额外配置 `kind`、`preview`；另可选顶层 `sorts`（最多 16 项，列表排序选项） |
+| `manifest.catalog` | 可选 `shortcuts`（最多 8 项）、`channels`（最多 24 项）；每项 `id`、`label` 非空且最多 64 字符、不含尖括号；`icon` 最多 24 字符；`sorts` 最多 16 项；频道可额外配置 `kind`、`preview`；另可选顶层 `sorts` / `authorSorts`（各最多 16 项，分别用于频道/标签页与作者目录服务端排序） |
 | `manifest.links.videoIdPathPattern` | 可选；匹配当前源的 URL 路径，首个捕获组应是可用的数字影片 ID；字段最多 128 字节 |
 | `manifest.account` | 可选；声明登录/注册表单（`login`、`register`）与账号子能力（`features`）。`login.enabled` 不可为 `false`；`register.enabled: false` 可隐藏注册入口；启用且提供 `fields` 时为 1～12 项（类型支持 `text`/`email`/`tel`/`password`/`code`/`captcha`/`turnstile`，单表单最多 2 个 `code`、2 个 `captcha`、1 个 `turnstile`），`name` 须为 1～40 位 ASCII 标识符且禁保留键（`__proto__`/`prototype`/`constructor`/`fields`/`challenges`/`expectedUserId`/`expectedOrigin`/`credentialOrigin`），`code` 须声明指向 `text`/`email`/`tel` 的 `targetField`（`cooldownSecs` 限 10～600），`confirmOf` 仅可用于 `password` 且不可自引用/循环，UI 文案不含 `<`/`>` 与控制字符，`autoComplete` 须在白名单内；`features` 含 `favorites`/`history`/`following`/`profile`（默认全 `true`）；`turnstile` 当前为预留槽位 |
 | `manifest.media.imageDecrypt` | 可选；仅在封面实际需要解密或剥离伪装前缀时使用。支持 `aes-128-cbc`（16 字节 `key`+`iv`）、`aes-128-ecb`（16 字节 `key`）、`aes-256-cbc`（32 字节 `key`+16 字节 `iv`）、`aes-256-ecb`（32 字节 `key`）、`xor`（重复异或 1～256 字节 `key`，可选 `keyEncoding: "utf8" \| "hex" \| "base64"`、`offset` 0～65536、`limit` 1～16777216）、`prefix-strip`（固定剥离 `stripBytes` 1～65536 字节，或省略 `stripBytes` 时在前 `maxScanBytes` 16～4096 字节内按图片魔数扫描）及 `magic-scan`（扫描前 16～4096 字节定位 JPEG/PNG/WebP/GIF/AVIF/HEIF 魔数）；AES 未声明 `keyEncoding` 时沿用既有 16/32 字节 ASCII 或 Base64/Base64URL 解码，声明 `keyEncoding` 时按对应编码校验 |
@@ -31,6 +31,10 @@
 顶层 `catalog.sorts` 用同一形状与同一上限声明列表排序选项：源声明时标准版频道页右上角漏斗菜单显示
 声明的选项（显示名用声明的 `name`，不翻译），请求 `category` 时通过独立可选字段 `order` 传入当前
 排序 key，频道二级分类仍走 `sort` 互不冲突；未声明时省略 `order`，漏斗菜单保持原有的本地指标排序。
+顶层 `catalog.authorSorts` 用同一形状与同一上限声明作者排序选项：源声明时作者目录页右上角排序菜单显示
+声明的选项（显示名用声明的 `name`，不翻译），请求 `popularAuthors` 时通过可选字段 `sort` 传入当前排序
+key；未声明时省略 `sort`，作者目录保持默认顺序。源声明顶层 `catalog.sorts` 时，标准版标签页的排序菜单
+同样显示声明的选项，选中后把该 key 作为 `tagVideos` 的 `sort` 传入。
 `icon` 支持 8 个内置图标名：`clock`、`star`、`spark`、`award`、`flame`、`film`、`layers`、`trophy`（其余回退 `film`）。
 频道 `kind` 为 `"post"` 时作为图文频道（受 `capabilities.posts` 控制），其余视为视频频道。
 频道 `preview` 可配 `limit`（1～20）、`cate`、`moreLabel`、`moreCate`、`moreName`
@@ -44,7 +48,7 @@
 | `network.origins` | 业务 API 固定线路与受限子域通配符（`https://*.example.com`），最多 64 项；首个非通配符项是默认地址。通配符项仅用于 `host.fetch` / 诊断白名单匹配，不作为固定线路展示、默认 `baseUrl` 或 `trusted_auth_origin`。正常业务应读取 `host.info.baseUrl`，不要在脚本里覆盖用户的线路选择 |
 | `network.mediaOrigins` | 声明封面、媒体及播放链所使用的 HTTPS origin 或受限子域通配符（`https://*.example.com`），最多 64 项，参与清单校验、离线源判定、签名载荷和 `host.info.mediaOrigins`；**不会加入 `host.fetch` 白名单**，当前客户端本地媒体路由也不以此字段拦截媒体域名 |
 | `network.publishOrigins` | `discoverMirrors` 读取发布页所需的精确 HTTPS origin（最多 16 项，不支持通配符）；另可使用 `origins` 中的地址 |
-| `network.mode` | 可选；`"http"`（默认）或 `"browser"`。设为 `"browser"` 后，插件内常规 `GET` 文本类 `host.fetch`（非 `publishOrigins`、`responseType: "text"`、`redirect: "follow"` 且无 `body`）自动改走应用内隔离 WebView 取页（首次预热隔离会话并清理残留 DOM 后，同源请求并发走 WebView 内 `window.fetch()` 快路径，保留原始 JSON/HTML、真实状态码、`Content-Type` 与安全自定义请求头，遇验证页或跨域跳转自动升级全页导航）；`POST`/`PUT`/`DELETE`/`HEAD`、`base64` 或 `manual` 重定向仍走纯 HTTP |
+| `network.mode` | 可选；`"http"`（默认）或 `"browser"`。默认 `"http"` 走原生 HTTP 客户端，对授权业务域（非 `publishOrigins`）的常规 `GET` 文本请求（`responseType: "text"`、`redirect: "follow"` 且无 `body`）命中 Cloudflare 等人机验证拦截（如 `cf-mitigated: challenge` 或 403/503 验证页）时，会自动按需调起隔离 WebView 过检，并将通过后的同源临时 Cookie（内存 6 小时 TTL）与真实 `User-Agent` 回写供后续 `host.fetch`/`host.fetchAsync` 复用；若严格 TLS 指纹校验导致回写后原生请求仍被拦截，会自动启用 15 分钟浏览器快路径租约（失败冷却 30 秒）。设为 `"browser"` 后，上述常规 `GET` 文本请求默认直接走隔离 WebView 取页（预热隔离会话并清理残留 DOM 后，同源请求并发走 `window.fetch()` 快路径，保留原始 JSON/HTML、真实状态码、`Content-Type` 与安全自定义请求头，遇验证页或跨域跳转自动升级全页导航）；`POST`/`PUT`/`DELETE`/`HEAD`、`base64` 或 `manual` 重定向在两种模式下均走原生 HTTP |
 | `updateUrls` | 独立的包更新地址（最多 8 项，不支持通配符）；不自动加入业务请求白名单 |
 
 `network.origins` 与 `network.mediaOrigins` 各自最多 64 项，`network.publishOrigins` 最多 16 项；精确项用 HTTPS origin 声明域名和可选端口，不把路径或凭据写进 origin。通配符项仅允许 `https://*.<domain>.<tld>` 形式（严格 HTTPS、通配符后至少两级合法域名标签，拒绝 `https://*`、`https://*.com`、嵌套 `*`、端口、路径、查询串、认证信息、IP 字面量与本机/保留域），且运行期每次请求仍须经宿主 `network_policy`、DNS 固定与私网/SSRF 检查。重定向也必须经过宿主的地址与网络校验。登录凭据只用于所属且获授权的线路；不要自行把凭据转发给发布页、第三方媒体域或其他镜像。详见[线路子系统](../subsystems/upstream-lines.md)。
@@ -53,6 +57,9 @@
 
 每次调用都会加载源脚本和建立独立 QuickJS 上下文，`host` 既是全局对象，也作为方法第二个参数传入。
 方法可直接返回可序列化的 JSON 值，也可返回 `Promise`（如 `async` 方法）：宿主会在同一次调用的超时与内存限额内驱动 QuickJS 微任务队列等待其完成，并沿用相同的错误映射规则；永不落定的 `Promise` 会在微任务队列排空后直接报错。全局变量不是跨调用存储。
+
+> [!WARNING]
+> **QuickJS 沙箱不是 Node.js 或浏览器**：`fetch`、`URL`、`URLSearchParams`、`atob`/`btoa`、`Buffer`、`TextEncoder`/`TextDecoder`、`console`、`setTimeout`/`setInterval`、`AbortController`、`DOMParser`、`window`/`document`、`require`/`import`/`export` 与 `host.storage.remove` **均不存在**，调用会在客户端直接抛出 `ReferenceError`/`TypeError`。删除存储键请用 `host.storage.set(key, null)`；完整替代写法见 [QuickJS 沙箱禁用 API 与替代速查表](checklist.md#二quickjs-沙箱禁用-api-与替代速查表)。
 
 | 接口 | 入参、返回及边界 |
 | --- | --- |
@@ -67,11 +74,11 @@
 | `host.storage.set(key, value)` | 存 UTF-8 字符串；传 `null` 删除；超限或落盘错误抛出异常 |
 
 运行时内存上限 32 MiB、栈 512 KiB。常规脚本执行时限 12 秒，初始化（6 秒）、线路探测（常规 6 秒、主线路自动选线首探 3 秒）等调用可用更短时限；
-`host.info.limits.timeoutMs` 是本次配置。`host.fetch` 的 `timeoutMs` 默认 10000 毫秒，转秒后夹紧至 2～20 秒，最多跟随 5 次重定向；
-常规调用中单次 `host.fetch` 不按脚本剩余时限提前中断（一键检测时受剩余时限约束），但请求返回回到 JS 后若已超脚本时限会立即中止执行。
+`host.info.limits.timeoutMs` 是本次配置。`host.fetch` / `host.fetchAsync` 的 `timeoutMs` 默认 10000 毫秒，转秒后夹紧至 2～20 秒，最多跟随 5 次重定向；
+所有调用（含普通业务调用与一键检测）均会按当前沙箱总 `deadline` 剩余时间夹紧单次请求超时，超时返回 `NET_TIMEOUT` 并中止后续脚本执行（交互式人机验证弹窗本身享有独立的最长 90 秒窗口）。
 请求体最多 256 KiB、响应体最多 2 MiB。宿主会丢弃 6 个底层传输请求头（`Host`、`Connection`、`Keep-Alive`、`Transfer-Encoding`、`Upgrade`、`Proxy-Authorization`），且不向 `res.headers` 暴露原始 `Set-Cookie`。
-Cookie 须通过单次请求的 `cookies`（对象或 `"k=v; ..."` 串，`headers.Cookie` 亦走同一校验管道）显式传入，并由响应的 `res.cookies` 与 `res.cookieHeader` 返回（同源重定向链路中的 `Set-Cookie` 按序合并并自动延续，清除型 `Max-Age<=0` 在 `res.cookies` 中记为 `""` 且不出现在 `res.cookieHeader`；单次上限 32 个 Cookie、单名 128 字节、单值 4 KiB、总头 8 KiB）。
-**Cookie 隔离边界**：仅对授权业务域（`network.origins`、已确认可信镜像及 `capabilities.lines` 下的当前线路）收发 Cookie；对 `publishOrigins`、一键检测（`source_test`）以及重定向跨出初始 origin 后的跳转一律静默不发送、不采集，且跨 origin 重定向会同步剥离 `Authorization`。宿主不提供跨调用持久化 Cookie Jar，登录态应交由 `SessionStore` 保存为 `token`，后续调用通过 `host.auth.token` 显式传入。
+Cookie 须通过单次请求的 `cookies`（对象或 `"k=v; ..."` 串，`headers.Cookie` 亦走同一校验管道）显式传入，并由响应的 `res.cookies` 与 `res.cookieHeader` 返回（同源重定向链路中的 `Set-Cookie` 按序合并并自动延续，清除型 `Max-Age<=0` 在 `res.cookies` 中记为 `""` 且不出现在 `res.cookieHeader`；插件显式传参上限 32 个 Cookie、单名 128 字节、单值 4 KiB、总头 8 KiB）。
+**Cookie 隔离边界与用户托管 Cookie**：仅对授权业务域（`network.origins`、已确认可信镜像及 `capabilities.lines` 下的当前线路）收发 Cookie；对 `publishOrigins`、一键检测（`source_test`）以及重定向跨出初始 origin 后的跳转一律静默不发送、不采集，且跨 origin 重定向会同步剥离 `Authorization`。插件脚本本身不拥有可写的跨调用持久化 Cookie Jar，账号登录态仍应交由 `SessionStore` 保存为 `token` 并经 `host.auth.token` 显式传入；但用户可在标准版「设置 → 视频源」单源菜单的「站点验证与 Cookie」中按授权 origin 手动导入或清空本源 Cookie（单源最多 16 个 origin、每 origin 最多 64 条，仅在本地按 `0600` 隔离落盘，不纳入分享短链或局域网互传）。发起授权同源 `host.fetch`/`host.fetchAsync` 时，宿主按「用户导入持久 Cookie → 内存过检临时 Cookie → 插件本次显式 `cookies`」由低到高合并发送（切源、移除源、登出、切换代理或清缓存时自动清理内存过检态）。
 
 ### 存储与稳定 ID
 

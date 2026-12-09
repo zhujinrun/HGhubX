@@ -17,7 +17,7 @@ pub(crate) use response::fixture_response;
 use hls::{dec, load_playlist};
 pub(crate) use hls::rewrite_playlist;
 use image::load_image;
-pub(crate) use segment::{get_cached_segment, is_cached_segment, load_segment, load_segment_raw};
+pub(crate) use segment::{get_cached_segment, is_cached_segment, load_segment, load_segment_raw, load_segment_raw_with_unwrap};
 use response::PROXIED_IMAGE_CACHE_CONTROL;
 pub(crate) use response::{apply_byte_range, respond, segment_response, PROXIED_MEDIA_CACHE_CONTROL};
 pub(super) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -39,6 +39,7 @@ pub const LOCAL_ORIGIN: &str = "hg://localhost";
 pub fn clear_caches() {
     crate::media_prefetch::clear();
     crate::media_referer::clear();
+    crate::media_cenc::clear_cache();
     image::clear_cache();
     hls::clear_cache();
     segment::clear_cache();
@@ -75,12 +76,13 @@ pub(crate) fn proxy_err_status(err: &str) -> u16 {
 ///
 /// `origin` 是本平台自定义协议的完整基址，见 [`LOCAL_ORIGIN`]；用于改写 m3u8 里的
 /// 分片与 key 地址。正常情况下调用方直接传 [`LOCAL_ORIGIN`]。
-pub async fn handle(path: &str, query: &str, origin: &str, range: Option<&str>) -> Response<Vec<u8>> {
-    handle_body(path, query, origin, range).await.map(MediaBody::into_vec)
+pub async fn handle(path: &str, query: &str, origin: &str, range: Option<&str>) -> Response<std::borrow::Cow<'static, [u8]>> {
+    let (parts, body) = handle_body(path, query, origin, range).await.into_parts();
+    Response::from_parts(parts, body.into_cow_async().await)
 }
 
 pub(crate) async fn handle_body(path: &str, query: &str, origin: &str, range: Option<&str>) -> Response<MediaBody> {
-    let (mut raw_u, mut preheat) = (None, false);
+    let (mut raw_u, mut preheat, mut skip_init, mut stop_prefetch) = (None, false, false, false);
     for kv in query.split('&') {
         if raw_u.is_none() {
             if let Some(u) = kv.strip_prefix("u=") {
@@ -88,8 +90,11 @@ pub(crate) async fn handle_body(path: &str, query: &str, origin: &str, range: Op
                 continue;
             }
         }
-        if kv == "preheat=1" {
-            preheat = true;
+        match kv {
+            "preheat=1" => preheat = true,
+            "skip_init=1" => skip_init = true,
+            "stop_prefetch=1" => stop_prefetch = true,
+            _ => {}
         }
     }
     let target = raw_u.map(dec).unwrap_or_default();
@@ -110,9 +115,14 @@ pub(crate) async fn handle_body(path: &str, query: &str, origin: &str, range: Op
                 Err(e) => respond_error(proxy_err_status(&e), e),
             }
         },
-        "/hls" => match load_playlist(&target, origin, preheat).await {
-            Ok(text) => respond_body(200, "application/vnd.apple.mpegurl", MediaBody::SharedStr(text), "no-store"),
-            Err(e) => respond_error(proxy_err_status(&e), e),
+        "/hls" => if stop_prefetch {
+            crate::media_prefetch::pause_playlist(&target);
+            respond_body(204, "text/plain", MediaBody::Static(b""), "no-store")
+        } else {
+            match load_playlist(&target, origin, preheat, skip_init).await {
+                Ok(text) => respond_body(200, "application/vnd.apple.mpegurl", MediaBody::SharedStr(text), "no-store"),
+                Err(e) => respond_error(proxy_err_status(&e), e),
+            }
         },
         "/seg" => serve_segment(&target, range, origin, preheat).await,
         _ => respond_body(404, "text/plain", MediaBody::Static(b"not found"), "no-store"),

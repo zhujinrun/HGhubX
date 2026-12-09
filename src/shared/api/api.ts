@@ -91,8 +91,56 @@ export const playlist = (url: string) => `${LOCAL}/hls?u=${encodeURIComponent(ur
 
 /* ── 调用封装 ───────────────────────────────────────────── */
 
+const DEBUG_LOG_BATCH_LIMIT = 16;
+const DEBUG_LOG_BATCH_BYTES = 8192;
+const DEBUG_LOG_FLUSH_MS = 200;
+const DEBUG_LOG_URGENT_RE = /^\[(?:error|reject|error-boundary|env)\]/;
+
+let debugLogQueue: string[] = [];
+let debugLogQueueChars = 0;
+let debugLogTimer: ReturnType<typeof setTimeout> | null = null;
+let debugLogLifecycleBound = false;
+
+export function flushDebugLog(): Promise<void> {
+  if (debugLogTimer !== null) {
+    clearTimeout(debugLogTimer);
+    debugLogTimer = null;
+  }
+  if (!debugLogQueue.length) return Promise.resolve();
+  const payload = debugLogQueue.join("\n");
+  debugLogQueue = [];
+  debugLogQueueChars = 0;
+  return invoke("debug_log", { msg: payload }).then(() => undefined, () => undefined);
+}
+
+function ensureDebugLogLifecycle(): void {
+  if (debugLogLifecycleBound || typeof window === "undefined") return;
+  debugLogLifecycleBound = true;
+  window.addEventListener("pagehide", () => { void flushDebugLog(); });
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) void flushDebugLog();
+    });
+  }
+}
+
 /** 写一行到应用数据目录 debug.log（用户反馈「打不开」时要的就是它） */
-export const logLine = (msg: string) => invoke("debug_log", { msg }).catch(() => {});
+export const logLine = (msg: string): Promise<void> => {
+  if (DEBUG_LOG_URGENT_RE.test(msg)) {
+    void flushDebugLog();
+    return invoke("debug_log", { msg }).then(() => undefined, () => undefined);
+  }
+  ensureDebugLogLifecycle();
+  debugLogQueue.push(msg);
+  debugLogQueueChars += msg.length + 1;
+  if (debugLogQueue.length >= DEBUG_LOG_BATCH_LIMIT || debugLogQueueChars >= DEBUG_LOG_BATCH_BYTES) {
+    return flushDebugLog();
+  }
+  if (debugLogTimer === null) {
+    debugLogTimer = setTimeout(() => { void flushDebugLog(); }, DEBUG_LOG_FLUSH_MS);
+  }
+  return Promise.resolve();
+};
 
 /** 只读命令：链路抖动时可以安全重试一次；写操作绝不重试（避免重复提交） */
 const READ_ONLY = new Set([
@@ -295,7 +343,7 @@ export const api = {
   topic: (slug: string, page = 1, size = 20) => call<TopicDetail>("api_topic", { slug, page, size }),
   tags: () => call<{ categories: TagGroup[] }>("api_tags"),
   hotTags: () => call<{ items: HotTagItem[] }>("api_hot_tags"),
-  tagVideos: (tag: string, page = 1, size = 20, sort: "latest" | "hot" = "latest") =>
+  tagVideos: (tag: string, page = 1, size = 20, sort: string = "latest") =>
     call<Paged<VideoCard>>("api_tag_videos", { tag, page, size, sort }),
   postTag: (tag: string, page = 1, size = 20) =>
     call<Paged<Post>>("api_post_tag", { tag, page, size }),
@@ -372,7 +420,8 @@ export const api = {
     call<Paged<Post>>("api_post_category", { route, page, size, sort: sort ?? null }),
   related: (id: number) => call<{ items: VideoCard[] }>("api_related", { id }),
   following: (page = 1, size = 20) => call<Paged<VideoCard>>("api_following", { page, size }),
-  popularAuthors: (page = 1, size = 100) => call<UserDirectory>("api_popular_authors", { page, size }),
+  popularAuthors: (page = 1, size = 100, sort?: string) =>
+    call<UserDirectory>("api_popular_authors", { page, size, ...(sort ? { sort } : {}) }),
   user: (id: number) => call<UserProfile>("api_user", { id }),
   userStats: (id: number) => call<{ user_id: number; like_count: number; following: number; followers: number; video_count: number; post_count: number }>("api_user_stats", { id }),
   userVideos: (id: number, page = 1, size = 20) => call<Paged<VideoCard>>("api_user_videos", { id, page, size }),
@@ -405,6 +454,16 @@ export const api = {
     call<InstalledSourceSummary>("source_import", { input, activate }),
   sourceResolveImport: (input: string, activate = false) =>
     call<SourceResolveResult>("source_resolve_import", { input, activate }),
+  sourcePreviewImport: (input: string) =>
+    call<SourceImportPreview>("source_preview_import", { input }),
+  sourceCommitPreview: (previewId: string, selectedIds?: string[] | null, activate = false) =>
+    call<SourceResolveResult>("source_commit_preview", {
+      previewId,
+      selectedIds: selectedIds ?? null,
+      activate,
+    }),
+  sourceDiscardPreview: (previewId: string) =>
+    call<void>("source_discard_preview", { previewId }),
   sourceResolveFileImport: (id: string, activate = false) =>
     call<SourceResolveResult>("source_resolve_file_import", { id, activate }),
   sourceImportSubscription: (items: SubscriptionSiteInput[], activateFirst = true) =>
@@ -424,6 +483,14 @@ export const api = {
   sourceCheckUpdate: (id: string) => call<SourceUpdateOutcome>("source_check_update", { id }),
   sourceTest: (id: string, query?: string) =>
     call<SourceTestOutcome>("source_test", { id, query: query ?? null }),
+  sourceCookieStatus: (id: string) =>
+    call<SourceCookieStatus>("source_cookie_status", { id }),
+  sourceImportCookies: (id: string, raw: string) =>
+    call<SourceCookieStatus>("source_import_cookies", { id, raw }),
+  sourceClearCookies: (id: string) =>
+    call<SourceCookieStatus>("source_clear_cookies", { id }),
+  sourceVerifySite: (id: string) =>
+    call<SourceSiteVerifyResult>("source_verify_site", { id }),
   sourceTakeDeepLink: () => call<string | null>("source_take_deep_link"),
   sourceOpenBrowser: (sourceId: string, labels: SourceBrowserLabels) =>
     call<SourceBrowserLaunch>("source_open_browser", { sourceId, labels }),
@@ -702,6 +769,8 @@ export type SourceCatalogConfig = {
   channels?: CatalogChannel[];
   /** List sort options shown in the channel sort menu; undeclared sources keep the local metric menu. */
   sorts?: CatalogSort[];
+  /** Author sort options shown in the authors directory menu; undeclared sources keep the default order. */
+  authorSorts?: CatalogSort[];
 };
 
 export type SourceLinksConfig = {
@@ -893,6 +962,21 @@ export type SourceTestOutcome = {
   error?: string | null;
 };
 
+export type SourceCookieStatus = {
+  cookieCount: number;
+  manualCount: number;
+  clearanceCount: number;
+  hasClearance: boolean;
+  hasLearnedUa: boolean;
+  preferBrowser: boolean;
+};
+
+export type SourceSiteVerifyResult = {
+  verified: boolean;
+  nativeVerified: boolean;
+  status: SourceCookieStatus;
+};
+
 export type SubscriptionSitePreview = {
   id: string;
   key: string;
@@ -915,6 +999,36 @@ export type BundleImportFailure = {
   name: string;
   error: string;
 };
+
+export type SourcePreviewInstallStatus = "new" | "upgrade" | "same" | "downgrade" | "conflict";
+
+export type SourcePreviewItem = {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  origins: string[];
+  networkMode?: "http" | "browser";
+  capabilities: SourceCapabilities;
+  signature: { status: "trusted" | "self_signed" | "unsigned" | string; keyId: string; fingerprint: string };
+  codeBytes: number;
+  hasUpdateUrls: boolean;
+  installStatus: SourcePreviewInstallStatus;
+  installedVersion?: string | null;
+  installedActive: boolean;
+};
+
+export type SourceImportPreview =
+  | { kind: "single"; previewId: string; sourceHost?: string | null; item: SourcePreviewItem }
+  | {
+      kind: "bundle";
+      previewId: string;
+      sourceHost?: string | null;
+      items: SourcePreviewItem[];
+      invalid: { id: string; name: string; error: string }[];
+    }
+  | { kind: "subscription"; sourceHost?: string | null; preview: SubscriptionPreview };
 
 export type SourceResolveResult =
   | { kind: "imported"; summary: InstalledSourceSummary }
